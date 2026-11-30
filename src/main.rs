@@ -1,6 +1,7 @@
 mod amdgpu;
 mod demo;
 mod font;
+mod isa;
 mod pm4;
 mod scenarios;
 mod sources;
@@ -151,7 +152,7 @@ fn main() {
     unsafe { std::env::set_var("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/radeon_icd.json") };
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("info");
-    let allow = cmd == "extract" || cmd == "spirv" || args.iter().any(|a| a == "--while-playing");
+    let allow = cmd.starts_with("isa-") || cmd == "extract" || cmd == "spirv" || args.iter().any(|a| a == "--while-playing");
     if cmd != "info" && game_running() && !allow {
         eprintln!("kyty_emulator is running; not touching the GPU (pass --while-playing to override)");
         std::process::exit(2);
@@ -165,6 +166,9 @@ fn main() {
         "m2-particle-rl1" => scenarios::particle(true),
         "spirv" => cmd_spirv(args.get(2).map(String::as_str).unwrap_or("444dcb1ad39517da")),
         "demo" => demo::run(args.get(2).and_then(|a| a.parse().ok()).unwrap_or(600)),
+        "isa-split" => isa::check::split(),
+        "isa-harvest" => isa::check::harvest(),
+        "isa-check" => isa::check::check(),
         "extract" => cmd_extract(args.get(2).map(String::as_str).unwrap_or(SOURCES)),
         other => Err(format!("unknown command {other}; use info | m1")),
     };
