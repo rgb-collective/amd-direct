@@ -85,6 +85,50 @@ fn cmd_m1() -> Result<(), String> {
     }
 }
 
+/// Runs shaders/sdwa_mov.s: what does RDNA 2 hardware do with v_mov_b32 SDWA neg/abs?
+fn cmd_sdwa_mov() -> Result<(), String> {
+    static CODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sdwa_mov.bin"));
+    let dev = open()?;
+    let ctx = dev.context()?;
+    const GROUPS: u32 = 4;
+    const N: usize = 64 * GROUPS as usize;
+    let mut code = dev.alloc(4096, DOMAIN_GTT)?;
+    code.write(0, CODE);
+    let mut out = dev.alloc((N * 32) as u64, DOMAIN_GTT)?;
+    out.dwords().fill(0xDEAD_BEEF);
+    let d = pm4::Dispatch {
+        code_va: code.va,
+        rsrc1: pm4::rsrc1(16, false),
+        rsrc2: pm4::rsrc2(2, [true, false, false], 0),
+        rsrc3: 0,
+        threads: [64, 1, 1],
+        groups: [GROUPS, 1, 1],
+        user_data: vec![out.va as u32, (out.va >> 32) as u32],
+        wave32: false,
+    };
+    run(&dev, &ctx, &d, &[&code, &out])?;
+    let g = out.dwords();
+    let mut bad = 0;
+    for i in 0..N {
+        let r = &g[i * 8..i * 8 + 7];
+        let f = (i as f32 - 100.5).to_bits();
+        let b = (i as u32).wrapping_mul(0x9E37_79B1);
+        let want = [f, b, f ^ 0x8000_0000, f & 0x7FFF_FFFF, b ^ 0x8000_0000, b & 0x7FFF_FFFF, b | 0x8000_0000];
+        if r != want {
+            bad += 1;
+            if bad <= 4 {
+                println!("  thread {i}: got {r:08x?}\n            want {want:08x?}");
+            }
+        }
+    }
+    if bad == 0 {
+        println!("PASS: on all {N} threads neg flips bit 31, abs clears it, neg+abs sets it, on float and arbitrary bit patterns");
+        Ok(())
+    } else {
+        Err(format!("{bad} of {N} threads differ from the sign-bit model"))
+    }
+}
+
 /// Builds the IB for one dispatch, submits it and waits.
 fn run(dev: &Device, ctx: &amdgpu::Context, d: &pm4::Dispatch, bos: &[&amdgpu::Buffer]) -> Result<Duration, String> {
     let mut s = pm4::Stream::default();
@@ -160,6 +204,7 @@ fn main() {
     let r = match cmd {
         "info" => cmd_info(),
         "m1" => cmd_m1(),
+        "sdwa-mov" => cmd_sdwa_mov(),
         "m2-clear" => scenarios::clear(false),
         "m2-clear-rl1" => scenarios::clear(true),
         "m2-particle" => scenarios::particle(false),
