@@ -59,7 +59,7 @@ fn split_mad(d: u32, [a, b, c]: [u32; 3], abs: u32, neg: u32, clamp: u32, omod: 
     ]
 }
 
-fn lower_mad(i: &Inst, tmp: u32) -> Result<Option<[Inst; 2]>, String> {
+pub(crate) fn lower_mad(i: &Inst, tmp: u32) -> Result<Option<[Inst; 2]>, String> {
     let v = |r: u32| 256 + r;
     Ok(Some(match (i.format, i.op) {
         (Format::Vop3, V_MAD_F32) => {

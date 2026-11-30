@@ -218,6 +218,7 @@ fn main() {
         "isa-vgprs" => isa::check::vgprs_check(),
         "isa-rdna2" => isa::rdna2::lower_all(),
         "isa-samples" => isa::check::samples(),
+        "isa-rdna4" => isa::rdna4::census(),
         "isa-check" => isa::check::check(),
         "extract" => cmd_extract(args.get(2).map(String::as_str).unwrap_or(SOURCES)),
         other => Err(format!("unknown command {other}; use info | m1")),

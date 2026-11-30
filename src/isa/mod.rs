@@ -10,7 +10,9 @@ pub mod check;
 pub mod fields;
 pub mod layout;
 pub mod names_gfx10;
+pub mod ops_gfx12;
 pub mod rdna2;
+pub mod rdna4;
 pub mod regs;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
