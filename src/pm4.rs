@@ -22,7 +22,10 @@ pub const INIT_ORDER_MODE: u32 = 1 << 6;
 pub const INIT_CS_W32_EN: u32 = 1 << 15;
 
 fn pkt3(op: u32, body_dwords: usize, shader_type_compute: bool) -> u32 {
-    (3 << 30) | (((body_dwords as u32 - 1) & 0x3FFF) << 16) | (op << 8) | ((shader_type_compute as u32) << 1)
+    (3 << 30)
+        | (((body_dwords as u32 - 1) & 0x3FFF) << 16)
+        | (op << 8)
+        | ((shader_type_compute as u32) << 1)
 }
 
 #[derive(Default)]
@@ -71,7 +74,10 @@ impl Dispatch {
         s.set_sh(COMPUTE_STATIC_THREAD_MGMT_SE2, &[0xFFFF_FFFF, 0xFFFF_FFFF]);
         s.set_sh(COMPUTE_RESOURCE_LIMITS, &[0]);
         s.set_sh(COMPUTE_TMPRING_SIZE, &[0]);
-        s.set_sh(COMPUTE_PGM_LO, &[(self.code_va >> 8) as u32, (self.code_va >> 40) as u32]);
+        s.set_sh(
+            COMPUTE_PGM_LO,
+            &[(self.code_va >> 8) as u32, (self.code_va >> 40) as u32],
+        );
         s.set_sh(COMPUTE_PGM_RSRC1, &[self.rsrc1, self.rsrc2]);
         s.set_sh(COMPUTE_PGM_RSRC3, &[self.rsrc3]);
         s.set_sh(COMPUTE_NUM_THREAD_X, &self.threads);

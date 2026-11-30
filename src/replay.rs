@@ -3,7 +3,7 @@
 //! lowered for RDNA 2 and dispatched with the captured registers, and every buffer the program
 //! wrote is compared with what the emulator's Vulkan path produced for the same dispatch.
 
-use crate::amdgpu::{Buffer, Device, Wait, DOMAIN_GTT};
+use crate::amdgpu::{Buffer, Device, Sparse, Wait, DOMAIN_GTT};
 use crate::pm4;
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -11,6 +11,10 @@ use std::time::Duration;
 const PAGE: u64 = 4096;
 /// The backend's own buffers (code, command stream) live here, above any guest address.
 const OWN_VA: u64 = 0x7e00_0000_0000;
+/// Guest GPU addresses live in this stretch, kept sparse so that a guest access to memory the
+/// capture does not contain reads zero instead of hanging the queue.
+pub const GUEST_START: u64 = 0x40_0000;
+pub const GUEST_SIZE: u64 = (4 << 40) - GUEST_START;
 
 #[derive(Clone, Debug)]
 pub struct Range {
@@ -182,7 +186,7 @@ pub struct Outcome {
 }
 
 /// Runs one captured dispatch natively.
-pub fn replay(dev: &Device, c: &Capture, o: &Options) -> Result<Outcome, String> {
+pub fn replay<'d>(dev: &'d Device, space: &Sparse<'d>, c: &Capture, o: &Options) -> Result<Outcome, String> {
     let ps5: Vec<u32> = std::fs::read(format!("out/cs/{}.bin", c.hash))
         .map_err(|e| format!("out/cs/{}.bin: {e}", c.hash))?
         .chunks_exact(4)
@@ -201,7 +205,7 @@ pub fn replay(dev: &Device, c: &Capture, o: &Options) -> Result<Outcome, String>
     }
     let mut guest: Vec<Buffer> = Vec::with_capacity(runs.len());
     for &(start, len) in &runs {
-        let mut b = dev.alloc_at(len, DOMAIN_GTT, Some(start)).map_err(|e| format!("guest range {start:#x}+{len:#x}: {e}"))?;
+        let mut b = space.alloc(start, len, DOMAIN_GTT).map_err(|e| format!("guest range {start:#x}+{len:#x}: {e}"))?;
         for (k, page) in (start..start + len).step_by(PAGE as usize).enumerate() {
             b.bytes()[k * PAGE as usize..(k + 1) * PAGE as usize].copy_from_slice(&pages[&page]);
         }
@@ -293,6 +297,12 @@ fn diff(a: &[u8], b: &[u8]) -> (usize, usize, u64) {
 pub fn cmd(dev: &Device, dir: &str, only: &[String], o: &Options) -> Result<(), String> {
     std::fs::create_dir_all("out/replay").map_err(|e| e.to_string())?;
     let stems = list(dir)?;
+    // As low as the driver allows: a null descriptor makes a program read near address zero.
+    let space = [0x1000u64, 0x1_0000, 0x10_0000, 0x20_0000, GUEST_START]
+        .into_iter()
+        .find_map(|lo| dev.sparse(lo, GUEST_START + GUEST_SIZE - lo).ok())
+        .ok_or("cannot reserve the guest address range")?;
+    println!("guest address space {:#x}..{:#x} is sparse", space.start, space.start + space.size);
     let (mut ran, mut exact, mut skipped, mut failed) = (0, 0, 0, 0);
     let mut by_hash: BTreeMap<String, (usize, usize)> = BTreeMap::new(); // (replayed, exact)
     let mut tsv = String::from("stem\thash\tstatus\twritten_dwords\tdiffering_dwords\tunchanged_by_kyty\ttime_us\n");
@@ -311,7 +321,7 @@ pub fn cmd(dev: &Device, dir: &str, only: &[String], o: &Options) -> Result<(), 
             skipped += 1;
             continue;
         }
-        match replay(dev, &c, o) {
+        match replay(dev, &space, &c, o) {
             Ok(out) => {
                 ran += 1;
                 let (mut bad, mut total, mut worst, mut kyty_changed) = (0, 0, 0u64, 0);
