@@ -60,6 +60,7 @@ unsafe extern "C" {
     fn amdgpu_query_info(dev: DevH, id: u32, size: u32, value: *mut c_void) -> c_int;
     fn amdgpu_bo_alloc(dev: DevH, req: *mut BoAllocRequest, bo: *mut BoH) -> c_int;
     fn amdgpu_bo_free(bo: BoH) -> c_int;
+    fn amdgpu_create_bo_from_user_mem(dev: DevH, cpu: *mut c_void, size: u64, bo: *mut BoH) -> c_int;
     fn amdgpu_bo_cpu_map(bo: BoH, cpu: *mut *mut c_void) -> c_int;
     fn amdgpu_bo_cpu_unmap(bo: BoH) -> c_int;
     fn amdgpu_bo_export(bo: BoH, ty: u32, handle: *mut u32) -> c_int;
@@ -157,19 +158,54 @@ impl Device {
 
     /// A CPU-visible buffer mapped at a GPU virtual address, readable, writable and executable.
     pub fn alloc(&self, size: u64, domain: u32) -> Result<Buffer<'_>, String> {
+        self.alloc_at(size, domain, None)
+    }
+
+    /// Like `alloc`, but `at` asks for an exact GPU virtual address (a PS5 guest address, so
+    /// descriptors and pointers in guest memory work unchanged).
+    pub fn alloc_at(&self, size: u64, domain: u32, at: Option<u64>) -> Result<Buffer<'_>, String> {
         let size = size.next_multiple_of(4096);
         let mut req = BoAllocRequest { alloc_size: size, phys_alignment: 4096, preferred_heap: domain, flags: CREATE_CPU_ACCESS };
         let mut bo = null_mut();
         check(unsafe { amdgpu_bo_alloc(self.dev, &mut req, &mut bo) }, "bo alloc")?;
         let (mut va, mut vah) = (0u64, null_mut());
-        check(unsafe { amdgpu_va_range_alloc(self.dev, 0, size, 1 << 16, 0, &mut va, &mut vah, 0) }, "va alloc")?;
+        let r = unsafe { amdgpu_va_range_alloc(self.dev, 0, size, if at.is_some() { 4096 } else { 1 << 16 }, at.unwrap_or(0), &mut va, &mut vah, 0) };
+        if r != 0 || at.is_some_and(|a| a != va) {
+            unsafe {
+                if r == 0 {
+                    amdgpu_va_range_free(vah);
+                }
+                amdgpu_bo_free(bo);
+            }
+            return Err(format!("va alloc at {:#x?}: error {r}, got {va:#x}", at));
+        }
         check(unsafe { amdgpu_bo_va_op(bo, 0, size, va, VM_RWX, VA_OP_MAP) }, "va map")?;
         let mut cpu = null_mut();
         check(unsafe { amdgpu_bo_cpu_map(bo, &mut cpu) }, "cpu map")?;
         let mut kms = 0;
         check(unsafe { amdgpu_bo_export(bo, 1, &mut kms) }, "bo export")?;
         unsafe { std::ptr::write_bytes(cpu.cast::<u8>(), 0, size as usize) };
-        Ok(Buffer { _dev: self, bo, vah, va, size, cpu: cpu.cast(), kms })
+        Ok(Buffer { _dev: self, bo, vah, va, size, cpu: cpu.cast(), kms, user: false })
+    }
+
+    /// Wraps page-aligned process memory (for example emulator guest memory) as a buffer at GPU
+    /// virtual address `at`, without copying: the GPU reads and writes the caller's pages.
+    ///
+    /// # Safety
+    /// `ptr..ptr+size` must stay mapped and unmoved for the buffer's lifetime.
+    pub unsafe fn wrap_user(&self, ptr: *mut u8, size: u64, at: u64) -> Result<Buffer<'_>, String> {
+        let mut bo = null_mut();
+        check(unsafe { amdgpu_create_bo_from_user_mem(self.dev, ptr.cast(), size, &mut bo) }, "userptr bo")?;
+        let (mut va, mut vah) = (0u64, null_mut());
+        let r = unsafe { amdgpu_va_range_alloc(self.dev, 0, size, 4096, at, &mut va, &mut vah, 0) };
+        if r != 0 || va != at {
+            unsafe { amdgpu_bo_free(bo) };
+            return Err(format!("va alloc at {at:#x}: error {r}, got {va:#x}"));
+        }
+        check(unsafe { amdgpu_bo_va_op(bo, 0, size, va, VM_RWX, VA_OP_MAP) }, "va map")?;
+        let mut kms = 0;
+        check(unsafe { amdgpu_bo_export(bo, 1, &mut kms) }, "bo export")?;
+        Ok(Buffer { _dev: self, bo, vah, va, size, cpu: ptr, kms, user: true })
     }
 
     pub fn context(&self) -> Result<Context<'_>, String> {
@@ -193,6 +229,7 @@ pub struct Buffer<'d> {
     pub size: u64,
     cpu: *mut u8,
     kms: u32,
+    user: bool,
 }
 
 impl Buffer<'_> {
@@ -210,7 +247,9 @@ impl Buffer<'_> {
 impl Drop for Buffer<'_> {
     fn drop(&mut self) {
         unsafe {
-            amdgpu_bo_cpu_unmap(self.bo);
+            if !self.user {
+                amdgpu_bo_cpu_unmap(self.bo);
+            }
             amdgpu_bo_va_op(self.bo, 0, self.size, self.va, 0, VA_OP_UNMAP);
             amdgpu_va_range_free(self.vah);
             amdgpu_bo_free(self.bo);

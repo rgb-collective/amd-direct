@@ -87,6 +87,85 @@ fn cmd_m1() -> Result<(), String> {
     }
 }
 
+/// Milestone 4 groundwork: can a buffer live at a PS5 guest address, and can the GPU work on
+/// process memory in place? Runs the M1 fill shader into buffers at fixed GPU virtual addresses
+/// (addresses GTA VI uses for its own buffers) and into anonymous process memory wrapped as a
+/// buffer, and checks every value.
+fn cmd_fixed_va() -> Result<(), String> {
+    let dev = open()?;
+    let ctx = dev.context()?;
+    const GROUPS: u32 = 16;
+    const N: usize = 64 * GROUPS as usize;
+    // The backend's own buffers go high, out of the way of guest addresses (left to itself the
+    // driver hands out addresses from 4 GiB up, where PS5 memory also lives).
+    let mut code = dev.alloc_at(4096, DOMAIN_GTT, Some(0x7e00_0000_0000))?;
+    code.write(0, FILL);
+    let mut fill = |out: &mut amdgpu::Buffer, what: &str| -> Result<bool, String> {
+        out.dwords()[..N].fill(0xDEAD_BEEF);
+        let d = pm4::Dispatch {
+            code_va: code.va,
+            rsrc1: pm4::rsrc1(4, false),
+            rsrc2: pm4::rsrc2(2, [true, false, false], 0),
+            rsrc3: 0,
+            threads: [64, 1, 1],
+            groups: [GROUPS, 1, 1],
+            user_data: vec![out.va as u32, (out.va >> 32) as u32],
+            wave32: false,
+        };
+        let t = run(&dev, &ctx, &d, &[&code, &*out])?;
+        let ok = out.dwords()[..N].iter().enumerate().all(|(i, v)| *v == i as u32 * 3 + 7);
+        println!("  {what:44} va {:#014x}: {} ({t:?})", out.va, if ok { "PASS" } else { "FAIL" });
+        Ok(ok)
+    };
+    let mut all = true;
+    println!("driver-allocated buffers at fixed GPU virtual addresses:");
+    for (va, what) in [
+        (0x0000_0040_0000u64, "4 MiB (lowest PS5-style address)"),
+        (0x0001_0000_0000, "4 GiB"),
+        (0x0002_0000_0000, "8 GiB"),
+        (0x0010_0000_0000, "64 GiB"),
+        (0x00fb_98d5_0000, "GTA VI's 24 MiB buffer (0xfb98d50000)"),
+        (0x0104_ae00_0000, "GTA VI's 174 MiB arena (0x104ae00000)"),
+        (0x0107_dc6f_0000, "GTA VI's 90 MiB buffer (page of 0x107dc6f200)"),
+        (0x7f00_0000_0000, "127 TiB"),
+    ] {
+        match dev.alloc_at((N * 4) as u64, DOMAIN_GTT, Some(va)) {
+            Ok(mut b) => all &= fill(&mut b, what)?,
+            Err(e) => {
+                println!("  {what:44} {}", e.replace('\n', "").replace(' ', ""));
+                all = false;
+            }
+        }
+    }
+    println!("process memory wrapped in place (no copy):");
+    let size = 2usize << 20;
+    let mem = unsafe { mmap(std::ptr::null_mut(), size, 3, 0x22, -1, 0) }; // PROT_READ|WRITE, MAP_PRIVATE|MAP_ANONYMOUS
+    if mem as isize == -1 {
+        return Err("mmap failed".into());
+    }
+    match unsafe { dev.wrap_user(mem.cast(), size as u64, 0x0200_0000_0000) } {
+        Ok(mut b) => {
+            all &= fill(&mut b, "anonymous memory, GPU va 2 TiB")?;
+            // The CPU sees the GPU's writes through its own pointer, with no readback.
+            let direct = unsafe { std::slice::from_raw_parts(mem.cast::<u32>(), N) };
+            let ok = direct.iter().enumerate().all(|(i, v)| *v == i as u32 * 3 + 7);
+            println!("  {:44} {}", "same values through the process pointer", if ok { "PASS" } else { "FAIL" });
+            all &= ok;
+        }
+        Err(e) => {
+            println!("  userptr: {e}");
+            all = false;
+        }
+    }
+    unsafe { munmap(mem, size) };
+    if all { Ok(()) } else { Err("some placements failed".into()) }
+}
+
+unsafe extern "C" {
+    fn mmap(addr: *mut std::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut std::ffi::c_void;
+    fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
+}
+
 /// Runs shaders/sdwa_mov.s: what does RDNA 2 hardware do with v_mov_b32 SDWA neg/abs?
 fn cmd_sdwa_mov() -> Result<(), String> {
     static CODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sdwa_mov.bin"));
@@ -207,6 +286,7 @@ fn main() {
         "info" => cmd_info(),
         "m1" => cmd_m1(),
         "sdwa-mov" => cmd_sdwa_mov(),
+        "fixed-va" => cmd_fixed_va(),
         "sdwa-hw" => sdwa_hw::cmd_hw(&args),
         "half16-probe" => probe16::probe(args.get(2).map(String::as_str).filter(|a| !a.starts_with("--"))),
         "ds-flat-probe" => isa::rdna4::vflat::probe::run(args.iter().any(|a| a == "full")),
