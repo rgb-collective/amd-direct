@@ -1,14 +1,14 @@
-mod amdgpu;
 mod demo;
 mod font;
-mod isa;
-mod pm4;
 mod probe16;
 mod replay;
 mod scenarios;
 mod sdwa_hw;
-mod sources;
+mod vflat_probe;
 mod vkref;
+
+// The instruction model, encoders and the raw amdgpu runtime are the library half of this crate.
+use amd_direct::{amdgpu, isa, pm4, sources};
 
 use amdgpu::{DOMAIN_GTT, Device, Wait};
 use std::time::Duration;
@@ -300,7 +300,7 @@ fn main() {
         }
         "sdwa-hw" => sdwa_hw::cmd_hw(&args),
         "half16-probe" => probe16::probe(args.get(2).map(String::as_str).filter(|a| !a.starts_with("--"))),
-        "ds-flat-probe" => isa::rdna4::vflat::probe::run(args.iter().any(|a| a == "full")),
+        "ds-flat-probe" => vflat_probe::run(args.iter().any(|a| a == "full")),
         "m2-clear" => scenarios::clear(false),
         "m2-clear-rl1" => scenarios::clear(true),
         "m2-particle" => scenarios::particle(false),

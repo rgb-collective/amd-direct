@@ -23,7 +23,7 @@
 //! stack: high dword = v_med3_u32 0x80000000, 0x70000000, stack pointer). The amdgpu kernel
 //! driver programs private = 0x1000 and shared = 0x2000 for user contexts and user space cannot
 //! change them, so flat_store_dword moves the address into the target's apertures first (see
-//! `flat_store`). `probe` reads the bases back and runs that move on the RDNA 2 iGPU.
+//! `flat_store`). The `ds-flat-probe` command (src/vflat_probe.rs) reads the bases back and runs that move on the RDNA 2 iGPU.
 //!
 //! Scratch: on GFX10 the program itself sets the scratch base (s_setreg_b32 FLAT_SCR_LO/HI, from
 //! the scratch buffer address in a descriptor plus the per-wave offset the hardware passes in the
@@ -33,8 +33,6 @@
 //! are therefore dropped, and the dispatch has to provide a scratch ring whose per-wave size is
 //! at least the PS5 program's.
 
-#[path = "vflat_probe.rs"]
-pub mod probe;
 
 use super::{alu, sgpr, Cx, Todo};
 use crate::isa::{Ext, Format, Inst, SRC_LITERAL};
