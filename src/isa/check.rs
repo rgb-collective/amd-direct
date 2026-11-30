@@ -27,6 +27,10 @@ pub fn programs() -> Vec<(String, Vec<u32>)> {
         })
         .collect();
     v.sort();
+    // AMD_DIRECT_SAMPLE=N keeps every Nth program, for quick iteration.
+    if let Some(n) = std::env::var("AMD_DIRECT_SAMPLE").ok().and_then(|s| s.parse::<usize>().ok()) {
+        v = v.into_iter().step_by(n.max(1)).collect();
+    }
     v
 }
 
@@ -343,5 +347,49 @@ pub fn samples() -> Result<(), String> {
         println!("  {:8} {kind:6} {n:8}", format!("{f:?}"));
     }
     println!("{} (format, opcode, kind) keys", m.len());
+    Ok(())
+}
+
+/// Census of SDWA and DPP uses: which selector / modifier combinations the corpus needs.
+pub fn sdwa_census() -> Result<(), String> {
+    let mut combos: BTreeMap<String, (usize, String)> = BTreeMap::new();
+    let sel = |s: u32| ["B0", "B1", "B2", "B3", "W0", "W1", "DW", "?"][s as usize];
+    for (_, code) in programs() {
+        for (_, i) in program_insts(&code).0 {
+            let key = match i.ext {
+                super::Ext::Sdwa(_) if i.format == Format::Vopc => format!(
+                    "VOPC  src0 {}{}{}{} src1 {}{}{}{} sd {}",
+                    sel(i.ext_get("src0_sel")), if i.ext_get("src0_sext") == 1 { " sext" } else { "" },
+                    if i.ext_get("src0_neg") == 1 { " neg" } else { "" }, if i.ext_get("src0_abs") == 1 { " abs" } else { "" },
+                    sel(i.ext_get("src1_sel")), if i.ext_get("src1_sext") == 1 { " sext" } else { "" },
+                    if i.ext_get("src1_neg") == 1 { " neg" } else { "" }, if i.ext_get("src1_abs") == 1 { " abs" } else { "" },
+                    i.ext_get("sd")
+                ),
+                super::Ext::Sdwa(_) => format!(
+                    "{:?}  dst {} unused {} clamp {} omod {}  src0 {}{}  src1 {}{}",
+                    i.format, sel(i.ext_get("dst_sel")), ["PAD", "SEXT", "PRESERVE", "?"][i.ext_get("dst_unused") as usize],
+                    i.ext_get("clamp"), i.ext_get("omod"),
+                    sel(i.ext_get("src0_sel")), if i.ext_get("src0_sext") == 1 { " sext" } else { "" },
+                    if i.format == Format::Vop2 { sel(i.ext_get("src1_sel")) } else { "-" },
+                    if i.format == Format::Vop2 && i.ext_get("src1_sext") == 1 { " sext" } else { "" },
+                ),
+                super::Ext::Dpp16(_) => format!("DPP16 {:?} ctrl {:#x} fi {} bc {} bank {:#x} row {:#x}", i.format, i.ext_get("dpp_ctrl"), i.ext_get("fi"), i.ext_get("bc"), i.ext_get("bank_mask"), i.ext_get("row_mask")),
+                super::Ext::Dpp8(_) => "DPP8".to_string(),
+                super::Ext::None => continue,
+            };
+            let e = combos.entry(key).or_insert((0, String::new()));
+            e.0 += 1;
+            if !e.1.contains(i.name()) && e.1.len() < 90 {
+                e.1 += i.name();
+                e.1 += " ";
+            }
+        }
+    }
+    let mut v: Vec<_> = combos.into_iter().collect();
+    v.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
+    for (k, (n, names)) in &v {
+        println!("{n:8}  {k}   {names}");
+    }
+    println!("{} combinations", v.len());
     Ok(())
 }
