@@ -29,7 +29,9 @@ pub struct Cx {
     /// contents do not survive from one PS5 instruction to the next.
     pub tmp: u32,
 }
-pub const SPARE_VGPRS: u32 = 4;
+/// A BVH lookup can need all of them: a 64-bit node pointer and three vectors of three, each
+/// copied to consecutive registers.
+pub const SPARE_VGPRS: u32 = 11;
 
 pub const TARGET: super::layout::Target = super::layout::Target { s_branch: 0xBFA0_0000, code_end: 0xBF9F_0000 };
 
@@ -71,7 +73,7 @@ pub fn is_16bit(name: &str) -> bool {
 /// The GFX12 opcode. VOP3 encodes the e64 forms of VOP2 at 0x100 + op, VOP1 at 0x180 + op and
 /// VOPC at op in both generations, so a VOP3 opcode the table lacks follows from its e32 entry.
 pub fn op12(f: Format, op: u16) -> Option<u16> {
-    let t = super::ops_gfx12::op;
+    let t = |f, op| super::ops_gfx12::op(f, op).or_else(|| sdwa::op12(f, op));
     t(f, op).or_else(|| match (f, op) {
         (Format::Vop3, 0x000..=0x0FF) => t(Format::Vopc, op),
         (Format::Vop3, 0x100..=0x13F) => t(Format::Vop2, op - 0x100).map(|o| o + 0x100),
@@ -180,14 +182,14 @@ pub fn lower_inst(i: &Inst, cx: &Cx) -> Result<Vec<u32>, Todo> {
         // only wait longer, never shorter.
         (Format::Sopp, 0xC) => {
             let s = i.get("simm16");
-            let (vm, exp, lgkm) = (s & 0xF | (s >> 14 & 3) << 4, s >> 4 & 7, s >> 8 & 0xF);
+            let (vm, exp, lgkm) = (s & 0xF | (s >> 14 & 3) << 4, s >> 4 & 7, s >> 8 & 0x3F);
             if vm != 0x3F {
                 w.extend([sopp(0x40, 0), sopp(0x42, 0), sopp(0x43, 0)]); // loadcnt, samplecnt, bvhcnt
             }
             if exp != 7 {
                 w.push(sopp(0x44, exp));
             }
-            if lgkm != 0xF {
+            if lgkm != 0x3F {
                 w.extend([sopp(0x46, 0), sopp(0x47, 0)]); // dscnt, kmcnt
             }
         }

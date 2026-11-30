@@ -3,7 +3,9 @@ mod demo;
 mod font;
 mod isa;
 mod pm4;
+mod probe16;
 mod scenarios;
+mod sdwa_hw;
 mod sources;
 mod vkref;
 
@@ -205,6 +207,9 @@ fn main() {
         "info" => cmd_info(),
         "m1" => cmd_m1(),
         "sdwa-mov" => cmd_sdwa_mov(),
+        "sdwa-hw" => sdwa_hw::cmd_hw(&args),
+        "half16-probe" => probe16::probe(args.get(2).map(String::as_str).filter(|a| !a.starts_with("--"))),
+        "ds-flat-probe" => isa::rdna4::vflat::probe::run(args.iter().any(|a| a == "full")),
         "m2-clear" => scenarios::clear(false),
         "m2-clear-rl1" => scenarios::clear(true),
         "m2-particle" => scenarios::particle(false),
@@ -220,6 +225,7 @@ fn main() {
         "isa-samples" => isa::check::samples(),
         "isa-rdna4" => isa::rdna4::census(),
         "isa-sdwa" => isa::check::sdwa_census(),
+        "isa-sdwa-shapes" => sdwa_hw::cmd_shapes(),
         "isa-check" => isa::check::check(),
         "extract" => cmd_extract(args.get(2).map(String::as_str).unwrap_or(SOURCES)),
         other => Err(format!("unknown command {other}; use info | m1")),
