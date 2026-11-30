@@ -1,4 +1,6 @@
 mod amdgpu;
+mod demo;
+mod font;
 mod pm4;
 mod scenarios;
 mod sources;
@@ -162,6 +164,7 @@ fn main() {
         "m2-particle" => scenarios::particle(false),
         "m2-particle-rl1" => scenarios::particle(true),
         "spirv" => cmd_spirv(args.get(2).map(String::as_str).unwrap_or("444dcb1ad39517da")),
+        "demo" => demo::run(args.get(2).and_then(|a| a.parse().ok()).unwrap_or(600)),
         "extract" => cmd_extract(args.get(2).map(String::as_str).unwrap_or(SOURCES)),
         other => Err(format!("unknown command {other}; use info | m1")),
     };

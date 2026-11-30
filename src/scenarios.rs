@@ -10,7 +10,7 @@ use crate::{open, pm4, run, vkref};
 use std::time::Duration;
 
 /// A PS5/GFX10 buffer descriptor (V#). dword3: DST_SEL XYZW, FORMAT, OOB_SELECT, RESOURCE_LEVEL.
-fn vsharp(va: u64, stride: u32, records: u32, format: u32, oob: u32, resource_level: bool) -> [u32; 4] {
+pub(crate) fn vsharp(va: u64, stride: u32, records: u32, format: u32, oob: u32, resource_level: bool) -> [u32; 4] {
     [
         va as u32,
         ((va >> 32) as u32 & 0xFFFF) | (stride << 16),
@@ -19,9 +19,9 @@ fn vsharp(va: u64, stride: u32, records: u32, format: u32, oob: u32, resource_le
     ]
 }
 
-const FMT_32_FLOAT: u32 = 22;
-const OOB_STRUCTURED: u32 = 0;
-const OOB_RAW: u32 = 3;
+pub(crate) const FMT_32_FLOAT: u32 = 22;
+pub(crate) const OOB_STRUCTURED: u32 = 0;
+pub(crate) const OOB_RAW: u32 = 3;
 
 struct Rng(u64);
 impl Rng {
@@ -122,21 +122,21 @@ pub fn clear(resource_level: bool) -> Result<(), String> {
 /// Inputs for GTA VI 5e68c136049fb8d7, a particle update: per element i < count it reads xyz and
 /// a packed dword from P (stride 36) and two u16 pairs from Q, mixes in f16 constants from a
 /// constant buffer, and writes xyz back with 7 multiply-adds (madmk x4, mac x3).
-struct Particle {
-    cb0: Vec<u32>,
-    cb2: Vec<u32>,
-    p: Vec<u32>,
-    q: Vec<u32>,
+pub(crate) struct Particle {
+    pub(crate) cb0: Vec<u32>,
+    pub(crate) cb2: Vec<u32>,
+    pub(crate) p: Vec<u32>,
+    pub(crate) q: Vec<u32>,
 }
 
-const S7: u32 = 0x77;
-const STRIDE: u32 = 36;
-const FIRST: u32 = 100;
-const COUNT: u32 = 3300; // of 55 * 64 = 3520 threads
-const QOFF: u32 = 64;
-const CB1_INDEX: u32 = 3;
+pub(crate) const S7: u32 = 0x77;
+pub(crate) const STRIDE: u32 = 36;
+pub(crate) const FIRST: u32 = 100;
+pub(crate) const COUNT: u32 = 3300; // of 55 * 64 = 3520 threads
+pub(crate) const QOFF: u32 = 64;
+pub(crate) const CB1_INDEX: u32 = 3;
 
-fn particle_inputs() -> Particle {
+pub(crate) fn particle_inputs() -> Particle {
     let mut r = Rng(0x9E37_79B9_7F4A_7C15);
     let base = (S7 * 0x150) as usize / 4;
     let mut cb0 = vec![0u32; base + 0x150 / 4];
@@ -163,7 +163,7 @@ fn particle_inputs() -> Particle {
     Particle { cb0, cb2, p, q }
 }
 
-fn upload<'d>(dev: &'d Device, data: &[u32]) -> Result<Buffer<'d>, String> {
+pub(crate) fn upload<'d>(dev: &'d Device, data: &[u32]) -> Result<Buffer<'d>, String> {
     let mut b = dev.alloc((data.len() * 4) as u64, DOMAIN_GTT)?;
     b.dwords()[..data.len()].copy_from_slice(data);
     Ok(b)

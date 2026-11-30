@@ -5,6 +5,7 @@ the same bytes to the same instruction. Usage: isa_diff.py out/cs out/isa_diff.t
 import collections, glob, os, re, subprocess, sys
 
 MC = "/usr/bin/llvm-mc-21"
+TARGET = sys.argv[3] if len(sys.argv) > 3 else "gfx1036"
 ENC = re.compile(r"^\s*(\S.*?)\s*;\s*encoding:\s*\[(.*)\]")
 
 def hexwords(data):
@@ -46,9 +47,9 @@ def main(src, dst):
         verdict = "same"
         detail = ""
         for enc, text in samples.items():
-            got, bad = decode("gfx1036", enc)
+            got, bad = decode(TARGET, enc)
             if bad or not got:
-                verdict, detail = "invalid on gfx1036", text
+                verdict, detail = "invalid on " + TARGET, text
                 break
             if got[0][0] != text:
                 verdict, detail = "decodes differently", f"{text}  ->  {got[0][0]}"
