@@ -7,6 +7,7 @@
 //! read the same fields.
 
 pub mod check;
+pub mod fields;
 pub mod names_gfx10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

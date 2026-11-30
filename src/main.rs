@@ -168,6 +168,8 @@ fn main() {
         "demo" => demo::run(args.get(2).and_then(|a| a.parse().ok()).unwrap_or(600)),
         "isa-split" => isa::check::split(),
         "isa-harvest" => isa::check::harvest(),
+        "isa-fields" => isa::check::fields_check(),
+        "isa-semantics" => isa::check::semantics_check(),
         "isa-check" => isa::check::check(),
         "extract" => cmd_extract(args.get(2).map(String::as_str).unwrap_or(SOURCES)),
         other => Err(format!("unknown command {other}; use info | m1")),

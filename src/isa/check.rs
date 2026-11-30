@@ -156,3 +156,109 @@ pub fn check() -> Result<(), String> {
     }
     if ok == total { Ok(()) } else { Err(format!("{} mismatches", total - ok)) }
 }
+
+/// Every set bit of every corpus instruction must belong to a named field of its format.
+pub fn fields_check() -> Result<(), String> {
+    let mut stray: BTreeMap<String, (usize, u64, u32, String)> = BTreeMap::new();
+    let mut total = 0usize;
+    for (h, code) in programs() {
+        for (off, inst) in program_insts(&code).0 {
+            total += 1;
+            let (b, e) = inst.stray_bits();
+            if b != 0 || e != 0 {
+                let k = format!("{:?} {}", inst.format, inst.name());
+                let s = stray.entry(k).or_insert((0, 0, 0, format!("{h}+{:#x}", off * 4)));
+                s.0 += 1;
+                s.1 |= b;
+                s.2 |= e;
+            }
+        }
+    }
+    let n: usize = stray.values().map(|s| s.0).sum();
+    println!("{} of {total} instructions have bits outside the field model", n);
+    for (k, (c, b, e, ex)) in &stray {
+        println!("  {c:7} {k}: base bits {b:#018x}, ext bits {e:#010x}, e.g. {ex}");
+    }
+    if n == 0 { Ok(()) } else { Err("field model incomplete".into()) }
+}
+
+/// Field meanings, spot-checked against LLVM's text: register operands appear in LLVM's text in
+/// a known order per format, so each named register field must equal the register LLVM printed.
+pub fn semantics_check() -> Result<(), String> {
+    // One entry per operand: the operand's first register (file letter, number), or None for a constant.
+    fn regs(text: &str) -> Vec<Option<(char, u32)>> {
+        let ops = text.splitn(2, ' ').nth(1).unwrap_or("");
+        ops.split(", ")
+            .map(|o| {
+                let o = o.trim_start_matches(['-', '|']).trim_start_matches("neg(").trim_start_matches("abs(");
+                let o = o.split(' ').next().unwrap_or("");
+                let special = [("vcc_lo", 106), ("vcc_hi", 107), ("vcc", 106), ("m0", 124), ("null", 125), ("exec_lo", 126), ("exec_hi", 127), ("exec", 126)];
+                if let Some(&(_, n)) = special.iter().find(|(k, _)| o == *k || o.starts_with(&format!("{k}["))) {
+                    return Some(('s', n));
+                }
+                if let Some(t) = o.strip_prefix("ttmp") {
+                    let num: String = t.trim_start_matches('[').chars().take_while(|d| d.is_ascii_digit()).collect();
+                    return num.parse::<u32>().ok().map(|n| ('s', 108 + n));
+                }
+                let c = o.chars().next()?;
+                if c != 'v' && c != 's' {
+                    return None;
+                }
+                let num: String = o[1..].trim_start_matches('[').chars().take_while(|d| d.is_ascii_digit()).collect();
+                num.parse().ok().map(|n| (c, n))
+            })
+            .collect()
+    }
+    let mut checked: BTreeMap<String, (usize, usize, String)> = BTreeMap::new();
+    for (h, code) in programs() {
+        let or = oracle(&h);
+        for ((off, inst), text) in program_insts(&code).0.iter().zip(or) {
+            if text.starts_with('<') {
+                continue;
+            }
+            let r = regs(&text);
+            let name = inst.name();
+            // (field, register file, operand position in LLVM text)
+            let expect: Vec<(&str, char, usize, u32)> = match inst.format {
+                Format::Mubuf => {
+                    // LLVM prints "off" in the vaddr slot when neither offen nor idxen is set.
+                    let mut v = vec![("vdata", 'v', 0, 1), ("srsrc", 's', 2, 4)];
+                    if inst.get("offen") == 1 || inst.get("idxen") == 1 {
+                        v.push(("vaddr", 'v', 1, 1));
+                    }
+                    v
+                }
+                Format::Smem if name.starts_with("s_load") || name.starts_with("s_buffer_load") => vec![("sdata", 's', 0, 1), ("sbase", 's', 1, 2)],
+                Format::Ds if name.contains("addtid") => vec![],
+                Format::Ds if name.starts_with("ds_read") => vec![("vdst", 'v', 0, 1), ("addr", 'v', 1, 1)],
+                Format::Ds if name.starts_with("ds_write") => vec![("addr", 'v', 0, 1), ("data0", 'v', 1, 1)],
+                Format::Vop3 if inst.get("op") >= 0x140 && !name.starts_with("v_cmp") => {
+                    let f = if name.starts_with("v_readlane") || name.starts_with("v_readfirstlane") { 's' } else { 'v' };
+                    vec![("vdst", f, 0, 1)]
+                }
+                Format::Vop2 | Format::Vop1 if inst.ext == super::Ext::None && !name.starts_with("v_readfirstlane") => vec![("vdst", 'v', 0, 1)],
+                Format::Mimg if inst.nsa.is_empty() && !name.contains("bvh") => vec![("vdata", 'v', 0, 1), ("vaddr", 'v', 1, 1), ("srsrc", 's', 2, 4)],
+                Format::Flat if name.starts_with("global_load") => vec![("vdst", 'v', 0, 1), ("addr", 'v', 1, 1)],
+                _ => vec![],
+            };
+            for (field, file, pos, scale) in expect {
+                let key = format!("{:?}.{field}", inst.format);
+                let e = checked.entry(key).or_insert((0, 0, String::new()));
+                e.0 += 1;
+                let want = inst.get(field) * scale;
+                if r.get(pos).copied().flatten() != Some((file, want)) {
+                    e.1 += 1;
+                    if e.2.is_empty() {
+                        e.2 = format!("{h}+{:#x}: {text} (field {want})", off * 4);
+                    }
+                }
+            }
+        }
+    }
+    let mut bad = 0;
+    for (k, (n, b, ex)) in &checked {
+        println!("  {k:18} {n:8} checked, {b} differ {ex}");
+        bad += b;
+    }
+    if bad == 0 { Ok(()) } else { Err(format!("{bad} field values differ from LLVM")) }
+}
