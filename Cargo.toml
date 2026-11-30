@@ -1,0 +1,11 @@
+[package]
+name = "amd-direct"
+version = "0.1.0"
+edition = "2024"
+description = "Research prototype: drive the Raphael RDNA2 iGPU through amdgpu's userspace interface, no Vulkan"
+
+[dependencies]
+ash = "0.38"
+
+[profile.release]
+debug = true
