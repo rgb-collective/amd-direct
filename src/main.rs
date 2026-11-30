@@ -170,6 +170,8 @@ fn main() {
         "isa-harvest" => isa::check::harvest(),
         "isa-fields" => isa::check::fields_check(),
         "isa-semantics" => isa::check::semantics_check(),
+        "isa-vgprs" => isa::check::vgprs_check(),
+        "isa-rdna2" => isa::rdna2::lower_all(),
         "isa-check" => isa::check::check(),
         "extract" => cmd_extract(args.get(2).map(String::as_str).unwrap_or(SOURCES)),
         other => Err(format!("unknown command {other}; use info | m1")),

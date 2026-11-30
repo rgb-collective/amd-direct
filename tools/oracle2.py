@@ -3,16 +3,17 @@
 one line of hex bytes with an `s_nop 0x3fe` marker after every instruction). LLVM decodes the
 line; between two markers it must find exactly one instruction. Output out/oracle2/<hash>.txt:
 one line per instruction, LLVM's text or <invalid> / <multi: ...>.
-Usage: oracle2.py out/split out/oracle2"""
+Usage: oracle2.py out/split out/oracle2 [cpu, default gfx1013]"""
 import glob, os, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 
 MC = "/usr/bin/llvm-mc-21"
 MARK = "s_nop 0x3fe"
+CPU = sys.argv[3] if len(sys.argv) > 3 else "gfx1013"
 
 def one(path):
     text = open(path).read()
-    r = subprocess.run([MC, "--disassemble", "-arch=amdgcn", "-mcpu=gfx1013"], input=text, capture_output=True, text=True)
+    r = subprocess.run([MC, "--disassemble", "-arch=amdgcn", f"-mcpu={CPU}"], input=text, capture_output=True, text=True)
     bad_cols = sorted(int(c) for c in re.findall(r":1:(\d+): warning: invalid instruction encoding", r.stderr))
     # Marker positions (in columns) tell which group a warning belongs to.
     toks = text.split(" ")

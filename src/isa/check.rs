@@ -262,3 +262,50 @@ pub fn semantics_check() -> Result<(), String> {
     }
     if bad == 0 { Ok(()) } else { Err(format!("{bad} field values differ from LLVM")) }
 }
+
+/// Highest VGPR per program from the operand model vs from LLVM's text. The model may only be
+/// higher (an over-approximated width), never lower.
+pub fn vgprs_check() -> Result<(), String> {
+    let re_hi = |t: &str| -> u32 {
+        let mut hi = 0;
+        let b = t.as_bytes();
+        let mut i = 0;
+        while i + 1 < b.len() {
+            let word_start = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
+            if word_start && b[i] == b'v' {
+                let rest = &t[i + 1..];
+                let (s, range) = if let Some(r) = rest.strip_prefix('[') { (r, true) } else { (rest, false) };
+                let a: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if !a.is_empty() {
+                    let mut n: u32 = a.parse().unwrap();
+                    if range {
+                        let e: String = s[a.len() + 1..].chars().take_while(|c| c.is_ascii_digit()).collect();
+                        n = e.parse().unwrap_or(n);
+                    }
+                    hi = hi.max(n + 1);
+                }
+            }
+            i += 1;
+        }
+        hi
+    };
+    let (mut equal, mut over, mut under) = (0, 0, Vec::new());
+    for (h, code) in programs() {
+        let insts = program_insts(&code).0;
+        let mine = super::regs::vgpr_count(&insts);
+        let llvm = oracle(&h).iter().filter(|t| !t.starts_with('<')).map(|t| {
+            let ops = t.splitn(2, ' ').nth(1).unwrap_or("");
+            re_hi(ops)
+        }).max().unwrap_or(0);
+        match mine.cmp(&llvm) {
+            std::cmp::Ordering::Equal => equal += 1,
+            std::cmp::Ordering::Greater => over += 1,
+            std::cmp::Ordering::Less => under.push(format!("{h}: model {mine}, llvm {llvm}")),
+        }
+    }
+    println!("VGPR count per program: {equal} equal to LLVM, {over} over (safe), {} under", under.len());
+    for u in under.iter().take(10) {
+        println!("  {u}");
+    }
+    if under.is_empty() { Ok(()) } else { Err("operand model misses VGPRs".into()) }
+}

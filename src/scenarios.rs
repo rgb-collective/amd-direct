@@ -217,10 +217,20 @@ pub fn particle(resource_level: bool) -> Result<(), String> {
     let kp = &k.data[2];
     let touched = (0..inp.p.len()).filter(|&i| kp[i] != inp.p[i]).count();
     println!("particle 5e68c136049fb8d7: kyty/RADV changed {touched} dwords of P in {:?} (GPU)", k.gpu_time);
-    let mut bad = 0;
+    // The Rust RDNA 2 encoder's output, then LLVM-assembled rewrites from tools/rewrite_mad.py.
+    let ps5: Vec<u32> = std::fs::read("out/cs/5e68c136049fb8d7.bin")
+        .map_err(|e| e.to_string())?
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let low = crate::isa::rdna2::lower(&ps5)?;
+    crate::isa::rdna2::verify(&ps5, &low)?;
+    let code: Vec<u8> = low.code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let (native, t) = particle_native(&code, &inp, resource_level)?;
+    println!(" native, lowered by the Rust RDNA 2 encoder ({} multiply-adds split, {} VGPRs), {t:?} (wall, incl. submit):", low.mads, low.vgprs);
+    let mut bad = report("native vs kyty", &native, kp);
     for variant in ["muladd", "fma"] {
-        let code = std::fs::read(format!("out/rw/5e68c136049fb8d7.{variant}.bin"))
-            .map_err(|e| format!("{e} (run tools/rewrite_mad.py first)"))?;
+        let Ok(code) = std::fs::read(format!("out/rw/5e68c136049fb8d7.{variant}.bin")) else { continue };
         let (native, t) = particle_native(&code, &inp, resource_level)?;
         println!(" native, PS5 code with v_mad*/v_mac* rewritten as {variant}, {t:?} (wall, incl. submit):");
         let n = report("native vs kyty", &native, kp);
