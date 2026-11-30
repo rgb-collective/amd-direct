@@ -67,7 +67,15 @@ pub fn run(max_seconds: u64) -> Result<(), String> {
     println!("checking both programs against Kyty's Vulkan translation first...");
     let verified = crate::scenarios::clear(false).is_ok() && crate::scenarios::particle(false).is_ok();
     let clear_code = std::fs::read("out/cs/444dcb1ad39517da.bin").map_err(|e| e.to_string())?;
-    let part_code = std::fs::read("out/rw/5e68c136049fb8d7.muladd.bin").map_err(|e| e.to_string())?;
+    // The particle program as the Rust RDNA 2 encoder lowers it from the PS5 original.
+    let ps5: Vec<u32> = std::fs::read("out/cs/5e68c136049fb8d7.bin")
+        .map_err(|e| e.to_string())?
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let part_code: Vec<u8> = crate::isa::rdna2::lower(&ps5)?.code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    // AMD_DIRECT_FRAMES=<dir>: also save every third frame there (for making pictures).
+    let frames_dir = std::env::var("AMD_DIRECT_FRAMES").ok();
 
     let dev = open()?;
     let info = dev.info()?;
@@ -217,7 +225,7 @@ pub fn run(max_seconds: u64) -> Result<(), String> {
         let dim = 0xFFB0_B0B0;
         font::draw(&mut img, W, 8, 6, 2, white, &format!("AMD IGPU, {} CUS: RAW AMDGPU PM4, NO VULKAN", info.cu_active));
         font::draw(&mut img, W, 8, 24, 1, dim, &format!(
-            "CLEAR 444DCB1A (UNMODIFIED PS5 CODE) {:6.0} US   PARTICLES 5E68C136 (MAD SPLIT) {:6.0} US",
+            "CLEAR 444DCB1A (UNMODIFIED PS5 CODE) {:6.0} US   PARTICLES 5E68C136 (RUST RDNA2 ENCODER) {:6.0} US",
             sum_c / frame as f64 * 1e6, sum_p / frame as f64 * 1e6));
         font::draw(&mut img, W, 8, 34, 1, dim, &format!(
             "FRAME {}  {:.0} FPS  {} PARTICLES   BIT-EXACT VS KYTY VULKAN: {}", frame, last_fps.2, COUNT, if verified { "YES" } else { "NO" }));
@@ -235,6 +243,13 @@ pub fn run(max_seconds: u64) -> Result<(), String> {
         }
         font::draw(&mut img, W, W - 420, H - 76, 1, dim, &format!("SUBMIT-TO-FENCE TIME, LAST 200 FRAMES (MAX {:.0} US)", maxv));
 
+        if let Some(dir) = frames_dir.as_ref().filter(|_| frame % 3 == 0 && frame < 400) {
+            let mut ppm = format!("P6 {W} {H} 255\n").into_bytes();
+            for px in &img {
+                ppm.extend_from_slice(&[(px >> 16) as u8, (px >> 8) as u8, *px as u8]);
+            }
+            let _ = std::fs::write(format!("{dir}/frame_{frame:04}.ppm"), ppm);
+        }
         if frame % 60 == 1 {
             // The latest frame as a PPM, for checking the demo without looking at the screen.
             let mut ppm = format!("P6 {W} {H} 255\n").into_bytes();

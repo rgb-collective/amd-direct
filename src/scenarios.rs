@@ -229,11 +229,22 @@ pub fn particle(resource_level: bool) -> Result<(), String> {
     let (native, t) = particle_native(&code, &inp, resource_level)?;
     println!(" native, lowered by the Rust RDNA 2 encoder ({} multiply-adds split, {} VGPRs), {t:?} (wall, incl. submit):", low.mads, low.vgprs);
     let mut bad = report("native vs kyty", &native, kp);
+    // AMD_DIRECT_DUMP=<dir>: save the buffers (for making pictures).
+    let dump = |name: &str, d: &[u32]| {
+        if let Ok(dir) = std::env::var("AMD_DIRECT_DUMP") {
+            let b: Vec<u8> = d.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let _ = std::fs::write(format!("{dir}/{name}.bin"), b);
+        }
+    };
+    dump("particle_in", &inp.p);
+    dump("particle_native", &native);
+    dump("particle_kyty", kp);
     for variant in ["muladd", "fma"] {
         let Ok(code) = std::fs::read(format!("out/rw/5e68c136049fb8d7.{variant}.bin")) else { continue };
         let (native, t) = particle_native(&code, &inp, resource_level)?;
         println!(" native, PS5 code with v_mad*/v_mac* rewritten as {variant}, {t:?} (wall, incl. submit):");
         let n = report("native vs kyty", &native, kp);
+        dump(&format!("particle_{variant}"), &native);
         if variant == "muladd" {
             bad += n;
         }

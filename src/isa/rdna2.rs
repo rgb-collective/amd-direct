@@ -5,11 +5,9 @@
 //! - v_mad_f32, v_mac_f32 (e32/e64), v_madmk_f32, v_madak_f32 become v_mul_f32 into a spare VGPR
 //!   followed by v_add_f32: two roundings, as on the PS5 (and as Kyty's OpFMul + OpFAdd with
 //!   NoContraction), so results are bit-exact. FMA would differ by up to 69 ulp in GTA's code.
-//! - Branches (SOPP simm16) are re-targeted for the new layout.
-//! - PC-relative addresses (s_getpc_b64 sN; s_add_u32 sN, lit, sN) are re-targeted too: GTA's
-//!   compute programs keep a constant table after s_endpgm and address it this way.
-//! The data after the last s_endpgm is kept and keeps its alignment modulo 256 bytes.
+//! Positions change, so layout.rs re-targets branches and PC-relative addresses.
 
+use super::layout::{is_branch, lay_out, Target};
 use super::{check::program_insts, decode, Ext, Format, Inst, SRC_LITERAL};
 
 const V_ADD_F32_E64: u32 = 0x103;
@@ -19,7 +17,7 @@ const V_MAD_F32: u16 = 0x141;
 const VOP2_MAC_F32: u16 = 0x1F;
 const VOP2_MADMK_F32: u16 = 0x20;
 const VOP2_MADAK_F32: u16 = 0x21;
-const S_CODE_END: u32 = 0xBF9F_0000;
+const TARGET: Target = Target { s_branch: 0xBF82_0000, code_end: 0xBF9F_0000 };
 const S_GETPC_B64: u16 = 0x1F; // SOP1
 const S_ADD_U32: u16 = 0x0; // SOP2
 
@@ -90,10 +88,6 @@ fn lower_mad(i: &Inst, tmp: u32) -> Result<Option<[Inst; 2]>, String> {
     }))
 }
 
-fn is_branch(i: &Inst) -> bool {
-    i.format == Format::Sopp && (i.name().starts_with("s_branch") || i.name().starts_with("s_cbranch"))
-}
-
 /// Lowers one PS5 program (the raw code blob, including any data after s_endpgm).
 pub fn lower(code: &[u32]) -> Result<Lowered, String> {
     let (insts, complete) = program_insts(code);
@@ -105,170 +99,24 @@ pub fn lower(code: &[u32]) -> Result<Lowered, String> {
     let ps5_vgprs = super::regs::vgpr_count(&insts);
     let tmp = ps5_vgprs;
 
-    // Old dword offset -> instruction index (plus the end).
-    let mut index = std::collections::HashMap::new();
-    for (k, (o, _)) in insts.iter().enumerate() {
-        index.insert(*o, k);
-    }
-    index.insert(end, insts.len());
-
-    // PC-relative pairs: (getpc index, add index).
-    let mut relocs = Vec::new();
-    for (k, (_, i)) in insts.iter().enumerate() {
-        if i.format == Format::Sop1 && i.op == S_GETPC_B64 {
-            let sd = i.get("sdst");
-            let add = insts[k + 1..].iter().take(4).position(|(_, a)| {
-                a.format == Format::Sop2 && a.op == S_ADD_U32 && a.get("sdst") == sd && a.get("ssrc1") == sd && a.get("ssrc0") == SRC_LITERAL
-            });
-            match add {
-                Some(p) => relocs.push((k, k + 1 + p)),
-                None => return Err(format!("s_getpc_b64 at {:#x} without a matching s_add_u32", insts[k].0 * 4)),
-            }
-        }
-    }
-
-    // New instruction sequence per old instruction.
-    let mut pieces: Vec<Vec<Inst>> = Vec::with_capacity(insts.len());
+    let mut pieces: Vec<Vec<u32>> = Vec::with_capacity(insts.len());
     let mut mads = 0;
     for (_, i) in &insts {
+        let mut w = Vec::new();
         match lower_mad(i, tmp)? {
             Some(pair) => {
                 mads += 1;
-                pieces.push(pair.to_vec());
+                pair.iter().for_each(|p| p.encode(&mut w));
             }
-            None => pieces.push(vec![i.clone()]),
+            None => i.encode(&mut w),
         }
+        pieces.push(w);
     }
     if mads > 0 && tmp >= 256 {
         return Err("no spare VGPR".into());
     }
-
-    // Layout, with branch islands where the grown program puts a target out of simm16 reach:
-    // an island is `s_branch +1` (fall-through skips it) followed by `s_branch target`, placed
-    // before an instruction part-way; the far branch goes to the island instead. Islands are
-    // added until every branch reaches, so a hop may itself be relayed by another island.
-    #[derive(Clone, Copy)]
-    enum Target {
-        Old(usize),
-        Island(usize),
-    }
-    const REACH: isize = 30000; // dwords; simm16 allows 32767, the margin absorbs later islands
-    let mut branch_target: Vec<Option<Target>> = insts
-        .iter()
-        .map(|(old, i)| is_branch(i).then(|| Target::Old((*old as isize + 1 + i.get("simm16") as u16 as i16 as isize) as usize)))
-        .collect();
-    let mut islands: Vec<(usize, Target)> = Vec::new(); // (before old instruction index, target)
-    let s_branch = |simm: isize| Inst { format: Format::Sopp, op: 2, w: [0xBF82_0000 | (simm as i16 as u16 as u32), 0], ext: Ext::None, literal: None, nsa: vec![] };
-    let (new_off, island_off, new_end, new_tail) = loop {
-        let mut by_pos: Vec<Vec<usize>> = vec![vec![]; insts.len() + 1];
-        for (id, (k, _)) in islands.iter().enumerate() {
-            by_pos[*k].push(id);
-        }
-        let mut new_off = Vec::with_capacity(insts.len() + 1);
-        let mut island_off = vec![0usize; islands.len()];
-        let mut o = 0;
-        for (k, p) in pieces.iter().enumerate() {
-            for &id in &by_pos[k] {
-                island_off[id] = o;
-                o += 2;
-            }
-            new_off.push(o);
-            o += p.iter().map(|i| i.len_dwords()).sum::<usize>();
-        }
-        let new_end = o;
-        new_off.push(new_end);
-        // The data keeps its alignment modulo 256 bytes (64 dwords); s_code_end fills the gap.
-        let new_tail = new_end + (end as isize - new_end as isize).rem_euclid(64) as usize;
-        let resolve = |t: Target| -> Result<usize, String> {
-            match t {
-                Target::Island(id) => Ok(island_off[id] + 1),
-                Target::Old(old) if old >= end => Ok(new_tail + (old - end)),
-                Target::Old(old) => index.get(&old).map(|&k| new_off[k]).ok_or(format!("target {:#x} is not an instruction boundary", old * 4)),
-            }
-        };
-        // (pc after the branch, target, which branch)
-        let mut far = None;
-        let sources = branch_target.iter().enumerate().filter_map(|(k, t)| t.map(|t| (new_off[k] + 1, t, Ok(k))));
-        let relays = islands.iter().enumerate().map(|(id, (_, t))| (island_off[id] + 2, *t, Err(id)));
-        for (pc, t, who) in sources.chain(relays) {
-            let d = resolve(t)? as isize - pc as isize;
-            if !(-32768..=32767).contains(&d) {
-                far = Some((pc, d, t, who));
-                break;
-            }
-        }
-        let Some((pc, d, t, who)) = far else { break (new_off, island_off, new_end, new_tail) };
-        // The instruction boundary furthest toward the target that is still within reach.
-        let want = pc as isize + d.signum() * REACH;
-        let m = new_off.partition_point(|&o| (o as isize) < want);
-        let m = if d > 0 { m.saturating_sub(1) } else { m }.min(insts.len());
-        let id = islands.len();
-        islands.push((m, t));
-        match who {
-            Ok(k) => branch_target[k] = Some(Target::Island(id)),
-            Err(i) => islands[i].1 = Target::Island(id),
-        }
-        if islands.len() > 4096 {
-            return Err("branch islands do not converge".into());
-        }
-    };
-    let resolve = |t: Target| -> usize {
-        match t {
-            Target::Island(id) => island_off[id] + 1,
-            Target::Old(old) if old >= end => new_tail + (old - end),
-            Target::Old(old) => new_off[index[&old]],
-        }
-    };
-    let map = |old: usize| -> Result<usize, String> {
-        if old >= end {
-            Ok(new_tail + (old - end))
-        } else {
-            index.get(&old).map(|&k| new_off[k]).ok_or(format!("target {:#x} is not an instruction boundary", old * 4))
-        }
-    };
-    let mut branches = 0;
-    for (k, t) in branch_target.iter().enumerate() {
-        if let Some(t) = t {
-            let ns = resolve(*t) as isize - (new_off[k] as isize + 1);
-            pieces[k][0].set("simm16", ns as i16 as u16 as u32);
-            branches += 1;
-        }
-    }
-    for &(g, a) in &relocs {
-        let pc_old = insts[g].0 + 1;
-        let lit = insts[a].1.literal.unwrap();
-        let target = (pc_old * 4) as i64 + lit as i32 as i64;
-        if target % 4 != 0 || target < 0 {
-            return Err(format!("unaligned PC-relative target {target:#x}"));
-        }
-        let nt = map(target as usize / 4)?;
-        let pc_new = new_off[g] + 1;
-        pieces[a][0].literal = Some(((nt as i64 - pc_new as i64) * 4) as i32 as u32);
-    }
-
-    let mut out = Vec::with_capacity(new_tail + tail.len() + 16);
-    let mut by_pos: Vec<Vec<usize>> = vec![vec![]; insts.len() + 1];
-    for (id, (k, _)) in islands.iter().enumerate() {
-        by_pos[*k].push(id);
-    }
-    for (k, p) in pieces.iter().enumerate() {
-        for &id in &by_pos[k] {
-            debug_assert_eq!(out.len(), island_off[id]);
-            s_branch(1).encode(&mut out);
-            s_branch(resolve(islands[id].1) as isize - (island_off[id] as isize + 2)).encode(&mut out);
-        }
-        for i in p {
-            i.encode(&mut out);
-        }
-    }
-    debug_assert_eq!(out.len(), new_end);
-    out.resize(new_tail, S_CODE_END);
-    out.extend_from_slice(tail);
-    // Instruction prefetch past the end reads s_code_end, as LLVM pads.
-    out.extend(std::iter::repeat_n(S_CODE_END, 16));
-    let mut island_offs = island_off.clone();
-    island_offs.sort();
-    Ok(Lowered { code: out, vgprs: ps5_vgprs + (mads > 0) as u32, mads, branches, pc_relocs: relocs.len(), islands: island_offs })
+    let l = lay_out(&insts, end, tail, pieces, &TARGET)?;
+    Ok(Lowered { code: l.code, vgprs: ps5_vgprs + (mads > 0) as u32, mads, branches: l.branches, pc_relocs: l.pc_relocs, islands: l.islands })
 }
 
 /// Structural check of a lowering: re-decoding the output gives the input's instructions in
@@ -349,7 +197,7 @@ pub fn verify(code: &[u32], l: &Lowered) -> Result<(), String> {
 /// out/rdna2/split/<hash>.hex (marker-separated, for LLVM's gfx1036 decoder).
 pub fn lower_all() -> Result<(), String> {
     std::fs::create_dir_all("out/rdna2/split").map_err(|e| e.to_string())?;
-    let (mut ok, mut mads, mut progs_mad, mut br, mut rel, mut isl) = (0, 0, 0, 0, 0, 0);
+    let (mut ok, mut mads, mut progs_mad, mut br, mut rel, mut isl, mut progs_rel, mut progs_isl) = (0, 0, 0, 0, 0, 0, 0, 0);
     let mut errs = Vec::new();
     for (h, code) in super::check::programs() {
         let l = match lower(&code).and_then(|l| verify(&code, &l).map(|_| l)) {
@@ -365,6 +213,8 @@ pub fn lower_all() -> Result<(), String> {
         br += l.branches;
         rel += l.pc_relocs;
         isl += l.islands.len();
+        progs_rel += (l.pc_relocs > 0) as usize;
+        progs_isl += !l.islands.is_empty() as usize;
         let bytes: Vec<u8> = l.code.iter().flat_map(|w| w.to_le_bytes()).collect();
         std::fs::write(format!("out/rdna2/{h}.bin"), &bytes).map_err(|e| e.to_string())?;
         let (insts, _) = program_insts(&l.code);
@@ -382,6 +232,7 @@ pub fn lower_all() -> Result<(), String> {
         std::fs::write(format!("out/rdna2/split/{h}.hex"), line.trim_end()).map_err(|e| e.to_string())?;
     }
     println!("lowered and verified {ok} programs: {mads} multiply-adds split in {progs_mad} programs, {br} branches and {rel} PC-relative addresses re-targeted, {isl} branch islands");
+    println!("programs: {} unchanged apart from layout, {progs_mad} with multiply-adds, {progs_rel} with a constant table, {progs_isl} with branch islands", ok - progs_mad);
     for e in errs.iter().take(10) {
         println!("  {e}");
     }

@@ -8,6 +8,7 @@
 
 pub mod check;
 pub mod fields;
+pub mod layout;
 pub mod names_gfx10;
 pub mod rdna2;
 pub mod regs;

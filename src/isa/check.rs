@@ -309,3 +309,39 @@ pub fn vgprs_check() -> Result<(), String> {
     }
     if under.is_empty() { Ok(()) } else { Err("operand model misses VGPRs".into()) }
 }
+
+/// Writes out/rdna4/samples.tsv: per (format, opcode, extension kind), the instruction count and
+/// up to 24 distinct LLVM texts. Target table generators assemble these for the target.
+pub fn samples() -> Result<(), String> {
+    std::fs::create_dir_all("out/rdna4").map_err(|e| e.to_string())?;
+    let mut m: BTreeMap<(Format, u16, &'static str), (usize, Vec<String>)> = BTreeMap::new();
+    let mut by_format: BTreeMap<(Format, &'static str), usize> = BTreeMap::new();
+    for (h, code) in programs() {
+        for ((_, inst), text) in program_insts(&code).0.iter().zip(oracle(&h)) {
+            let kind = match inst.ext {
+                super::Ext::None => "plain",
+                super::Ext::Sdwa(_) => "sdwa",
+                super::Ext::Dpp16(_) => "dpp16",
+                super::Ext::Dpp8(_) => "dpp8",
+            };
+            *by_format.entry((inst.format, kind)).or_default() += 1;
+            let e = m.entry((inst.format, inst.op, kind)).or_default();
+            e.0 += 1;
+            if !text.starts_with('<') && e.1.len() < 24 && !e.1.contains(&text) {
+                e.1.push(text);
+            }
+        }
+    }
+    let mut out = String::new();
+    for ((f, op, kind), (n, texts)) in &m {
+        for t in texts {
+            out += &format!("{f:?}\t{op:#x}\t{kind}\t{n}\t{t}\n");
+        }
+    }
+    std::fs::write("out/rdna4/samples.tsv", out).map_err(|e| e.to_string())?;
+    for ((f, kind), n) in &by_format {
+        println!("  {:8} {kind:6} {n:8}", format!("{f:?}"));
+    }
+    println!("{} (format, opcode, kind) keys", m.len());
+    Ok(())
+}
