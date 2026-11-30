@@ -116,6 +116,7 @@ pub fn lower(code: &[u32]) -> Result<Lowered, String> {
         return Err("no spare VGPR".into());
     }
     let l = lay_out(&insts, end, tail, pieces, &TARGET)?;
+    super::layout::verify(&insts, end, tail, &l, &TARGET)?;
     Ok(Lowered { code: l.code, vgprs: ps5_vgprs + (mads > 0) as u32, mads, branches: l.branches, pc_relocs: l.pc_relocs, islands: l.islands })
 }
 

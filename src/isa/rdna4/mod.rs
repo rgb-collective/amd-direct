@@ -205,6 +205,70 @@ pub fn lower_inst(i: &Inst, cx: &Cx) -> Result<Vec<u32>, Todo> {
     Ok(w)
 }
 
+pub struct Lowered {
+    pub code: Vec<u32>,
+    /// VGPRs the lowered program needs: the PS5 count plus the scratch registers.
+    pub vgprs: u32,
+    /// Dwords of code (before the padding and the data that followed s_endpgm).
+    pub code_dwords: usize,
+    pub islands: usize,
+}
+
+/// Lowers one PS5 program (the raw blob, including any data after s_endpgm) for RDNA 4.
+pub fn lower(code: &[u32]) -> Result<Lowered, String> {
+    let (insts, complete) = super::check::program_insts(code);
+    if !complete {
+        return Err("no s_endpgm".into());
+    }
+    let end = insts.last().map(|(o, i)| o + i.len_dwords()).unwrap();
+    let tail = &code[end..];
+    let cx = Cx { tmp: super::regs::vgpr_count(&insts) };
+    if cx.tmp + SPARE_VGPRS > 256 {
+        return Err("no room for scratch VGPRs".into());
+    }
+    let mut pieces = Vec::with_capacity(insts.len());
+    for (o, i) in &insts {
+        pieces.push(lower_inst(i, &cx).map_err(|why| format!("{} at {:#x}: {why}", i.name(), o * 4))?);
+    }
+    let l = super::layout::lay_out(&insts, end, tail, pieces, &TARGET)?;
+    super::layout::verify(&insts, end, tail, &l, &TARGET)?;
+    Ok(Lowered { vgprs: cx.tmp + SPARE_VGPRS, code_dwords: *l.offsets.last().unwrap(), islands: l.islands.len(), code: l.code })
+}
+
+/// Lowers every whole program and writes out/rdna4/bin/<hash>.bin (+ .len: code dwords), for
+/// tools/rdna4_whole.py to have LLVM decode each program end to end.
+pub fn lower_all() -> Result<(), String> {
+    let _ = std::fs::remove_dir_all("out/rdna4/bin");
+    std::fs::create_dir_all("out/rdna4/bin").map_err(|e| e.to_string())?;
+    let (mut ok, mut islands, mut grown, mut src) = (0usize, 0usize, 0usize, 0usize);
+    let mut errs: std::collections::BTreeMap<String, usize> = Default::default();
+    let progs = super::check::programs();
+    let mut tsv = String::new(); // hash, source code dwords, lowered code dwords (0 = not lowered)
+    for (h, code) in &progs {
+        let src_dwords = super::check::program_insts(code).0.last().map(|(o, i)| o + i.len_dwords()).unwrap_or(0);
+        let r = lower(code);
+        tsv += &format!("{h}\t{src_dwords}\t{}\n", r.as_ref().map(|l| l.code_dwords).unwrap_or(0));
+        match r {
+            Ok(l) => {
+                ok += 1;
+                islands += l.islands;
+                grown += l.code_dwords;
+                src += super::check::program_insts(code).0.last().map(|(o, i)| o + i.len_dwords()).unwrap();
+                let bytes: Vec<u8> = l.code.iter().flat_map(|w| w.to_le_bytes()).collect();
+                std::fs::write(format!("out/rdna4/bin/{h}.bin"), bytes).map_err(|e| e.to_string())?;
+                std::fs::write(format!("out/rdna4/bin/{h}.len"), l.code_dwords.to_string()).map_err(|e| e.to_string())?;
+            }
+            Err(e) => *errs.entry(e.splitn(2, ": ").nth(1).unwrap_or(&e).to_string()).or_default() += 1,
+        }
+    }
+    std::fs::write("out/rdna4/programs.tsv", tsv).map_err(|e| e.to_string())?;
+    println!("RDNA 4: {ok} of {} whole programs lowered and laid out ({islands} branch islands; code {src} -> {grown} dwords, {:+.1}%)", progs.len(), (grown as f64 / src as f64 - 1.0) * 100.0);
+    for (e, n) in errs {
+        println!("  {n:5} programs: {e}");
+    }
+    Ok(())
+}
+
 /// Lowers every instruction of the corpus that can be lowered so far and writes, per program,
 /// out/rdna4/split/<hash>.hex: each instruction's target dwords followed by a marker (an empty
 /// group where it is not lowered yet). Prints the census of what is left.

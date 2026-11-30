@@ -224,6 +224,7 @@ fn main() {
         "isa-rdna2" => isa::rdna2::lower_all(),
         "isa-samples" => isa::check::samples(),
         "isa-rdna4" => isa::rdna4::census(),
+        "isa-rdna4-all" => isa::rdna4::lower_all(),
         "isa-sdwa" => isa::check::sdwa_census(),
         "isa-sdwa-shapes" => sdwa_hw::cmd_shapes(),
         "isa-check" => isa::check::check(),

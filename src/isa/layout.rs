@@ -27,6 +27,10 @@ pub struct Layout {
     pub pc_relocs: usize,
     /// Dword offsets of the branch islands.
     pub islands: Vec<usize>,
+    /// Dword offset of each source instruction's piece, then the end of the code.
+    pub offsets: Vec<usize>,
+    /// Dword offset of the data that followed the source's s_endpgm.
+    pub tail: usize,
 }
 
 pub fn is_branch(i: &Inst) -> bool {
@@ -188,5 +192,66 @@ pub fn lay_out(insts: &[(usize, Inst)], end: usize, tail: &[u32], mut pieces: Ve
     out.extend(std::iter::repeat_n(t.code_end, 16));
     let mut island_offs = island_off;
     island_offs.sort();
-    Ok(Layout { code: out, branches, pc_relocs: relocs.len(), islands: island_offs })
+    Ok(Layout { code: out, branches, pc_relocs: relocs.len(), islands: island_offs, offsets: new_off, tail: new_tail })
+}
+
+/// Re-derives every position-dependent value from the laid-out bytes: each branch (followed
+/// through its islands) lands on the piece of its source target, each PC-relative literal
+/// reaches the image of its source address, and the tail data is intact.
+pub fn verify(insts: &[(usize, Inst)], end: usize, tail: &[u32], l: &Layout, t: &Target) -> Result<(), String> {
+    let mut index = std::collections::HashMap::new();
+    for (k, (o, _)) in insts.iter().enumerate() {
+        index.insert(*o, k);
+    }
+    index.insert(end, insts.len());
+    let map = |old: usize| -> Option<usize> {
+        if old >= end { Some(l.tail + old - end) } else { index.get(&old).map(|&k| l.offsets[k]) }
+    };
+    if l.code[l.tail..l.tail + tail.len()] != *tail || (l.tail as isize - end as isize).rem_euclid(64) != 0 {
+        return Err("tail data moved or changed".into());
+    }
+    for &isl in &l.islands {
+        if l.code[isl] != t.s_branch | 1 || l.code[isl + 1] & 0xFFFF_0000 != t.s_branch {
+            return Err(format!("malformed branch island at {:#x}", isl * 4));
+        }
+    }
+    let simm = |w: u32| w as u16 as i16 as isize;
+    for (k, (old, i)) in insts.iter().enumerate() {
+        if is_branch(i) {
+            let want = map((*old as isize + 1 + simm(i.w[0])) as usize);
+            let mut at = (l.offsets[k] as isize + 1 + simm(l.code[l.offsets[k]])) as usize;
+            let mut hops = 0;
+            while at > 0 && l.islands.binary_search(&(at - 1)).is_ok() {
+                at = (at as isize + 1 + simm(l.code[at])) as usize;
+                hops += 1;
+                if hops > 64 {
+                    return Err("island loop".into());
+                }
+            }
+            if want != Some(at) {
+                return Err(format!("branch at {:#x} lands wrong", old * 4));
+            }
+        }
+    }
+    for (g, a) in pc_relocs(insts)? {
+        let want = map((((insts[g].0 + 1) * 4) as i64 + insts[a].1.literal.unwrap() as i32 as i64) as usize / 4);
+        // The PC is the address after the getpc piece; the literal is the last dword of the add's piece.
+        let lit = l.code[l.offsets[a + 1] - 1 - island_dwords_before(l, a + 1, l.offsets[a + 1])];
+        let pc = l.offsets[g + 1] - island_dwords_before(l, g + 1, l.offsets[g + 1]);
+        let got = ((pc * 4) as i64 + lit as i32 as i64) as usize / 4;
+        if want != Some(got) {
+            return Err(format!("PC-relative address at {:#x} lands wrong", insts[g].0 * 4));
+        }
+    }
+    Ok(())
+}
+
+/// Islands sit immediately before a piece; the dwords between the previous piece's end and
+/// `next_off` (the next piece's start) are island dwords.
+fn island_dwords_before(l: &Layout, _k: usize, next_off: usize) -> usize {
+    let mut n = 0;
+    while next_off >= n + 2 && l.islands.binary_search(&(next_off - n - 2)).is_ok() {
+        n += 2;
+    }
+    n
 }
