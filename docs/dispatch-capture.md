@@ -88,4 +88,6 @@ Limits, from the environment (the hook does nothing at all unless the first is s
 - `KYTY_DISPATCH_CAPTURE_MAX` (default 200 dispatches), `KYTY_DISPATCH_CAPTURE_PER_HASH`
   (default 3), `KYTY_DISPATCH_CAPTURE_BYTES` (default 512 MiB in total),
   `KYTY_DISPATCH_CAPTURE_RANGE` (default 16 MiB per range), `KYTY_DISPATCH_CAPTURE_FROM_FRAME`
-  (default 0: skip dispatches before this frame).
+  (default 0: skip dispatches before this frame), `KYTY_DISPATCH_CAPTURE_AFTER_SECS` (default 0:
+  skip dispatches in the first so many seconds after the emulator started; gameplay begins
+  roughly 110-160 s after launch).
