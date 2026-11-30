@@ -6,6 +6,7 @@
 //! of its format, so encoding it back for the same target is exact; target encoders (rdna2, rdna4)
 //! read the same fields.
 
+pub mod access;
 pub mod check;
 pub mod fields;
 pub mod layout;

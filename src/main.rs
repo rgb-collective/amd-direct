@@ -4,6 +4,7 @@ mod font;
 mod isa;
 mod pm4;
 mod probe16;
+mod replay;
 mod scenarios;
 mod sdwa_hw;
 mod sources;
@@ -287,6 +288,16 @@ fn main() {
         "m1" => cmd_m1(),
         "sdwa-mov" => cmd_sdwa_mov(),
         "fixed-va" => cmd_fixed_va(),
+        "replay" => {
+            let dir = args.get(2).filter(|a| !a.starts_with("--")).cloned().unwrap_or_else(|| "out/capture/run1".into());
+            let only: Vec<String> = args.iter().skip(3).filter(|a| !a.starts_with("--")).cloned().collect();
+            let o = replay::Options {
+                ieee: args.iter().any(|a| a == "--ieee"),
+                dx10_clamp: !args.iter().any(|a| a == "--no-dx10-clamp"),
+                timeout: TIMEOUT,
+            };
+            open().and_then(|dev| replay::cmd(&dev, &dir, &only, &o))
+        }
         "sdwa-hw" => sdwa_hw::cmd_hw(&args),
         "half16-probe" => probe16::probe(args.get(2).map(String::as_str).filter(|a| !a.starts_with("--"))),
         "ds-flat-probe" => isa::rdna4::vflat::probe::run(args.iter().any(|a| a == "full")),
@@ -307,6 +318,7 @@ fn main() {
         "isa-rdna4-all" => isa::rdna4::lower_all(),
         "isa-sdwa" => isa::check::sdwa_census(),
         "isa-sdwa-shapes" => sdwa_hw::cmd_shapes(),
+        "isa-access" => isa::access::run(),
         "isa-check" => isa::check::check(),
         "extract" => cmd_extract(args.get(2).map(String::as_str).unwrap_or(SOURCES)),
         other => Err(format!("unknown command {other}; use info | m1")),
