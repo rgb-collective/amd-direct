@@ -14,7 +14,7 @@ const OWN_VA: u64 = 0x7e00_0000_0000;
 /// Guest GPU addresses live in this stretch, kept sparse so that a guest access to memory the
 /// capture does not contain reads zero instead of hanging the queue.
 pub const GUEST_START: u64 = 0x40_0000;
-pub const GUEST_SIZE: u64 = (4 << 40) - GUEST_START;
+pub const GUEST_SIZE: u64 = (64 << 40) - GUEST_START;
 
 #[derive(Clone, Debug)]
 pub struct Range {
@@ -47,6 +47,9 @@ pub struct Capture {
     pub scratch_en: bool,
     pub float_mode: u32,
     pub vgprs: u32,
+    /// COMPUTE_PGM_RSRC1 DX10_CLAMP and IEEE_MODE as the game set them, when the capture has them.
+    pub dx10_clamp: Option<bool>,
+    pub ieee_mode: Option<bool>,
     pub ranges: Vec<Range>,
     pub blob: Vec<u8>,
     pub complete: bool,
@@ -87,6 +90,8 @@ impl Capture {
                 "scratch_en" => c.scratch_en = n(0)? != 0,
                 "float_mode" => c.float_mode = n(0)? as u32,
                 "vgprs" => c.vgprs = n(0)? as u32,
+                "dx10_clamp" => c.dx10_clamp = Some(n(0)? != 0),
+                "ieee_mode" => c.ieee_mode = Some(n(0)? != 0),
                 "range" => {
                     if v.len() < 7 {
                         return Err(format!("short range line: {line}"));
@@ -219,7 +224,7 @@ pub fn replay<'d>(dev: &'d Device, space: &Sparse<'d>, c: &Capture, o: &Options)
     let wave32 = c.wave_size == 32;
     let vgprs = low.vgprs.max(c.vgprs);
     let mut rsrc1 = pm4::rsrc1(vgprs, wave32) & !(0xFF << 12) & !(1 << 21) & !(1 << 23);
-    rsrc1 |= (c.float_mode & 0xFF) << 12 | (o.dx10_clamp as u32) << 21 | (o.ieee as u32) << 23;
+    rsrc1 |= (c.float_mode & 0xFF) << 12 | (c.dx10_clamp.unwrap_or(o.dx10_clamp) as u32) << 21 | (c.ieee_mode.unwrap_or(o.ieee) as u32) << 23;
     // LDS_SIZE is in units of 128 dwords, bits 23:15; TG_SIZE_EN is bit 10.
     let rsrc2 = pm4::rsrc2(c.user_sgprs, c.tgid_en, c.tidig_comp_cnt) | (c.tg_size_en as u32) << 10 | (c.lds_size_dwords.div_ceil(128) & 0x1FF) << 15;
     let mut s = pm4::Stream::default();
