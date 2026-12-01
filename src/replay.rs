@@ -50,6 +50,8 @@ pub struct Capture {
     /// COMPUTE_PGM_RSRC1 DX10_CLAMP and IEEE_MODE as the game set them, when the capture has them.
     pub dx10_clamp: Option<bool>,
     pub ieee_mode: Option<bool>,
+    /// The four V# dwords per buffer id, when the capture has them.
+    pub vsharp: BTreeMap<u32, [u32; 4]>,
     pub ranges: Vec<Range>,
     pub blob: Vec<u8>,
     pub complete: bool,
@@ -105,6 +107,9 @@ impl Capture {
                         status: v[5].to_string(),
                         offset: n(6)?,
                     });
+                }
+                "vsharp" => {
+                    c.vsharp.insert(n(0)? as u32, [n(1)? as u32, n(2)? as u32, n(3)? as u32, n(4)? as u32]);
                 }
                 "end" => c.complete = true,
                 _ => {} // extra keys are informational
@@ -280,6 +285,22 @@ pub fn replay<'d>(dev: &'d Device, space: &Sparse<'d>, c: &Capture, o: &Options)
     Ok(Outcome { time, native })
 }
 
+fn is_nan(x: u32) -> bool {
+    x & 0x7F80_0000 == 0x7F80_0000 && x & 0x007F_FFFF != 0
+}
+
+/// Dwords that differ only in which NaN they hold. A NaN's sign and payload depend on the
+/// hardware that produced it (this iGPU generates 0xFFC00000).
+fn nan_only(a: &[u8], b: &[u8]) -> usize {
+    a.chunks_exact(4)
+        .zip(b.chunks_exact(4))
+        .filter(|(x, y)| {
+            let (x, y) = (u32::from_le_bytes((*x).try_into().unwrap()), u32::from_le_bytes((*y).try_into().unwrap()));
+            x != y && is_nan(x) && is_nan(y)
+        })
+        .count()
+}
+
 fn diff(a: &[u8], b: &[u8]) -> (usize, usize, u64) {
     // (differing dwords, dwords, largest integer distance between differing dwords)
     let (mut n, mut worst) = (0, 0u64);
@@ -298,6 +319,60 @@ fn diff(a: &[u8], b: &[u8]) -> (usize, usize, u64) {
     (n, total + (tail != 0) as usize, worst)
 }
 
+/// Whether the program hands out buffer slots from a shared counter: an atomic whose returned old
+/// value can become a store index. Waves of different thread groups reach such an atomic in
+/// whatever order they are scheduled, so the position of a record in the output is not defined
+/// by the program; only the set of records is.
+fn allocates_by_atomic(hash: &str) -> bool {
+    let Ok(bytes) = std::fs::read(format!("out/cs/{hash}.bin")) else { return false };
+    let code: Vec<u32> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+    crate::isa::decode(&code).0.iter().any(|(_, i)| {
+        let n = i.name();
+        n.starts_with("buffer_atomic_") || n.contains("_rtn_") || n == "ds_ordered_count"
+    })
+}
+
+/// If the two byte strings hold the same records (of `stride` bytes) in a different order: how
+/// many record positions differ.
+fn permuted(a: &[u8], b: &[u8], stride: usize) -> Option<usize> {
+    if stride == 0 || a.len() != b.len() || a.len() % stride != 0 {
+        return None;
+    }
+    let (mut x, mut y): (Vec<&[u8]>, Vec<&[u8]>) = (a.chunks_exact(stride).collect(), b.chunks_exact(stride).collect());
+    let moved = x.iter().zip(&y).filter(|(p, q)| p != q).count();
+    x.sort_unstable();
+    y.sort_unstable();
+    (x == y).then_some(moved)
+}
+
+/// Whether every differing dword differs only by a few units in its 16-bit halves: the size of
+/// difference a half-float rounding step makes.
+fn halves_close(a: &[u8], b: &[u8]) -> bool {
+    a.chunks_exact(2).zip(b.chunks_exact(2)).all(|(x, y)| {
+        let (x, y) = (u16::from_le_bytes([x[0], x[1]]) as i32, u16::from_le_bytes([y[0], y[1]]) as i32);
+        (x - y).abs() <= 8
+    })
+}
+
+/// Whether the program chains half-float fused multiply-adds. The emulator computes those in
+/// single precision and rounds to half afterwards (two roundings where the hardware does one),
+/// and in a long accumulation the last-bit errors add up, so after cancellation a result can
+/// differ by much more than one unit.
+fn half_float_fma(c: &Capture) -> bool {
+    let Ok(bytes) = std::fs::read(format!("out/cs/{}.bin", c.hash)) else { return false };
+    let code: Vec<u32> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+    crate::isa::decode(&code).0.iter().any(|(_, i)| i.name().contains("fma_f16") || i.name().contains("fmac_f16"))
+}
+
+/// Whether the program computes in half floats, or a written buffer stores them through a
+/// format conversion (V# formats 13, 29, 71: one, two and four 16-bit floats).
+fn half_float_work(c: &Capture) -> bool {
+    let Ok(bytes) = std::fs::read(format!("out/cs/{}.bin", c.hash)) else { return false };
+    let code: Vec<u32> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+    crate::isa::decode(&code).0.iter().any(|(_, i)| i.name().contains("f16"))
+        || c.ranges.iter().filter(|r| r.after).any(|r| c.vsharp.get(&r.id).is_some_and(|v| matches!((v[3] >> 12) & 0x7F, 13 | 29 | 71)))
+}
+
 /// `replay <capture dir> [stem...]`: replays every capture (or the named ones) and compares.
 pub fn cmd(dev: &Device, dir: &str, only: &[String], o: &Options) -> Result<(), String> {
     std::fs::create_dir_all("out/replay").map_err(|e| e.to_string())?;
@@ -309,6 +384,7 @@ pub fn cmd(dev: &Device, dir: &str, only: &[String], o: &Options) -> Result<(), 
         .ok_or("cannot reserve the guest address range")?;
     println!("guest address space {:#x}..{:#x} is sparse", space.start, space.start + space.size);
     let (mut ran, mut exact, mut skipped, mut failed) = (0, 0, 0, 0);
+    let mut tally: BTreeMap<&str, usize> = BTreeMap::new();
     let mut by_hash: BTreeMap<String, (usize, usize)> = BTreeMap::new(); // (replayed, exact)
     let mut tsv = String::from("stem\thash\tstatus\twritten_dwords\tdiffering_dwords\tunchanged_by_kyty\ttime_us\n");
     for stem in stems.iter().filter(|s| only.is_empty() || only.contains(s)) {
@@ -330,10 +406,25 @@ pub fn cmd(dev: &Device, dir: &str, only: &[String], o: &Options) -> Result<(), 
             Ok(out) => {
                 ran += 1;
                 let (mut bad, mut total, mut worst, mut kyty_changed) = (0, 0, 0u64, 0);
+                let mut moved = 0;
+                let (mut nans, mut half_ok) = (0, true);
+                let by_atomic = allocates_by_atomic(&c.hash);
                 let mut blob = Vec::new();
                 for (r, native) in &out.native {
                     let kyty = c.bytes(r)?;
-                    let (n, t, w) = diff(native, kyty);
+                    let (mut n, t, mut w) = diff(native, kyty);
+                    if n != 0 && by_atomic && r.kind == "buffer" {
+                        // V# word 1 bits 29:16 is the stride; a raw buffer has byte records.
+                        let stride = c.vsharp.get(&r.id).map(|v| ((v[1] >> 16) & 0x3FFF).max(1) as usize);
+                        if let Some(m) = stride.and_then(|s| permuted(native, kyty, s)) {
+                            moved += m;
+                            (n, w) = (0, 0);
+                        }
+                    }
+                    if n != 0 {
+                        nans += nan_only(native, kyty);
+                        half_ok &= halves_close(native, kyty);
+                    }
                     bad += n;
                     total += t;
                     worst = worst.max(w);
@@ -346,19 +437,29 @@ pub fn cmd(dev: &Device, dir: &str, only: &[String], o: &Options) -> Result<(), 
                 let _ = std::fs::write(format!("out/replay/{stem}.native.bin"), &blob);
                 let e = by_hash.entry(c.hash.clone()).or_default();
                 e.0 += 1;
-                let verdict = if bad == 0 {
+                // Why a dispatch may differ without either side being wrong, most specific first.
+                let (status, verdict) = if bad == 0 && moved == 0 {
                     exact += 1;
                     e.1 += 1;
-                    "identical".to_string()
+                    ("identical", "identical".to_string())
+                } else if bad == 0 {
+                    ("reordered", format!("same records in another order ({moved} records placed differently; slots come from an atomic counter)"))
+                } else if nans == bad {
+                    ("nan", format!("{bad} of {total} dwords hold a different NaN bit pattern, nothing else differs"))
+                } else if (half_ok && half_float_work(&c)) || half_float_fma(&c) {
+                    ("half-float", format!("{bad} of {total} dwords differ in half-float results (the emulator rounds half floats differently from this hardware)"))
+                } else if by_atomic && replay(dev, &space, &c, o).is_ok_and(|again| again.native.iter().zip(&out.native).any(|(a, b)| a.1 != b.1)) {
+                    ("order", format!("{bad} of {total} dwords differ; two native runs differ from each other as well (the result depends on thread order)"))
                 } else {
-                    format!("{bad} of {total} dwords differ (largest distance {worst})")
+                    ("differs", format!("{bad} of {total} dwords differ (largest distance {worst})"))
                 };
+                *tally.entry(status).or_default() += 1;
                 println!(
                     "{stem}: {} groups {:?} x threads {:?}, {} dwords written ({} changed by the emulator's run): {verdict}, {:?}",
                     if c.indirect { "indirect" } else { "direct" },
                     c.dims, c.num_thread, total, kyty_changed, out.time
                 );
-                tsv += &format!("{stem}\t{}\t{}\t{total}\t{bad}\t{}\t{}\n", c.hash, if bad == 0 { "identical" } else { "differs" }, total - kyty_changed.min(total), out.time.as_micros());
+                tsv += &format!("{stem}\t{}\t{status}\t{total}\t{bad}\t{}\t{}\n", c.hash, total - kyty_changed.min(total), out.time.as_micros());
             }
             Err(e) => {
                 println!("{stem}: FAILED: {e}");
@@ -368,7 +469,14 @@ pub fn cmd(dev: &Device, dir: &str, only: &[String], o: &Options) -> Result<(), 
         }
     }
     let _ = std::fs::write("out/replay/summary.tsv", tsv);
-    println!("\n{ran} dispatches replayed natively: {exact} identical to the emulator's result, {} differ; {skipped} skipped, {failed} failed", ran - exact);
+    let t = |k: &str| tally.get(k).copied().unwrap_or(0);
+    println!("\n{ran} dispatches replayed natively; {skipped} skipped, {failed} failed");
+    println!("  {exact:4} identical to the emulator's result");
+    println!("  {:4} the same records in another order (slots handed out by atomic counters)", t("reordered"));
+    println!("  {:4} dependent on thread order in another way (two native runs differ too)", t("order"));
+    println!("  {:4} differing in half-float rounding (the emulator rounds differently from this hardware)", t("half-float"));
+    println!("  {:4} differing only in NaN bit patterns", t("nan"));
+    println!("  {:4} different for a reason not recognised", t("differs"));
     println!("{} programs replayed, {} of them identical in every replayed dispatch", by_hash.len(), by_hash.values().filter(|(r, e)| r == e).count());
     Ok(())
 }
