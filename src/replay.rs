@@ -52,6 +52,9 @@ pub struct Capture {
     pub ieee_mode: Option<bool>,
     /// The four V# dwords per buffer id, when the capture has them.
     pub vsharp: BTreeMap<u32, [u32; 4]>,
+    /// Buffers the emulator backs with a GPU image: its guest memory copy is not what its run
+    /// read or wrote, so its bytes cannot be compared.
+    pub image_backed: Vec<u32>,
     pub ranges: Vec<Range>,
     pub blob: Vec<u8>,
     pub complete: bool,
@@ -111,6 +114,7 @@ impl Capture {
                 "vsharp" => {
                     c.vsharp.insert(n(0)? as u32, [n(1)? as u32, n(2)? as u32, n(3)? as u32, n(4)? as u32]);
                 }
+                "kyty_image" => c.image_backed.push(n(0)? as u32),
                 "end" => c.complete = true,
                 _ => {} // extra keys are informational
             }
@@ -444,12 +448,16 @@ pub fn cmd(dev: &Device, dir: &str, only: &[String], o: &Options) -> Result<(), 
                     ("identical", "identical".to_string())
                 } else if bad == 0 {
                     ("reordered", format!("same records in another order ({moved} records placed differently; slots come from an atomic counter)"))
+                } else if out.native.iter().any(|(r, _)| c.image_backed.contains(&r.id)) {
+                    ("image-backed", format!("{bad} of {total} dwords differ, but the emulator keeps this buffer in a GPU image and its captured bytes are not its result"))
                 } else if nans == bad {
                     ("nan", format!("{bad} of {total} dwords hold a different NaN bit pattern, nothing else differs"))
                 } else if (half_ok && half_float_work(&c)) || half_float_fma(&c) {
                     ("half-float", format!("{bad} of {total} dwords differ in half-float results (the emulator rounds half floats differently from this hardware)"))
                 } else if by_atomic && replay(dev, &space, &c, o).is_ok_and(|again| again.native.iter().zip(&out.native).any(|(a, b)| a.1 != b.1)) {
                     ("order", format!("{bad} of {total} dwords differ; two native runs differ from each other as well (the result depends on thread order)"))
+                } else if by_atomic {
+                    ("atomic", format!("{bad} of {total} dwords differ; the program stores values derived from atomic counters, so thread order is the likely cause (not confirmed for this dispatch)"))
                 } else {
                     ("differs", format!("{bad} of {total} dwords differ (largest distance {worst})"))
                 };
@@ -476,6 +484,8 @@ pub fn cmd(dev: &Device, dir: &str, only: &[String], o: &Options) -> Result<(), 
     println!("  {:4} dependent on thread order in another way (two native runs differ too)", t("order"));
     println!("  {:4} differing in half-float rounding (the emulator rounds differently from this hardware)", t("half-float"));
     println!("  {:4} differing only in NaN bit patterns", t("nan"));
+    println!("  {:4} not comparable: the emulator keeps the buffer in a GPU image", t("image-backed"));
+    println!("  {:4} different with atomic counters in play (thread order likely, not confirmed)", t("atomic"));
     println!("  {:4} different for a reason not recognised", t("differs"));
     println!("{} programs replayed, {} of them identical in every replayed dispatch", by_hash.len(), by_hash.values().filter(|(r, e)| r == e).count());
     Ok(())
