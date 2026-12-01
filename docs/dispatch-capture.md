@@ -105,6 +105,49 @@ Limits, from the environment (the hook does nothing at all unless the first is s
   skip dispatches in the first so many seconds after the emulator started; gameplay begins
   roughly 110-160 s after launch).
 
+## The hook as implemented (emulator commits dd1118f5 and 185383cc)
+
+### Index arithmetic and ids
+The arithmetic is that of the programs' code. `user_data[w] * mul` is a 32-bit product (`s_mul_i32`); the constant is added to it without wrapping (it is the load's immediate offset). `index << 4` is a 32-bit shift (`s_lshl_b32`). `mul` and the constant of an `I .. B` line are at most 0xffffffff; the offset of an `I .. T` line is at most 1 MiB, like every table offset. An `I .. B` line may only name a buffer listed before it, an `I .. T` line a table listed before it.
+
+Ids are below 2^32 and are defined once per kind in a program: tables, buffers and indices each have their own id space (`I 0` and `V 0` are different things). A line that repeats an id, or refers to one not yet defined, rejects the whole program.
+
+The hook reads an index and an index-selected V# from its stored copy of the holding buffer, so that buffer must itself be capturable. If it is unmapped or larger than the range limit, or the 4 or 16 bytes do not lie inside its `[base, base + size)`, the selected buffer is written as `range before buffer <id> 0x0 0 unmapped`, without a `vsharp` line, and an index that could not be read has no `index` line. The hook does not model what the hardware returns for an out-of-range `s_buffer_load`; such a dispatch is incomplete. An entry that is all zero is a null V#: `vsharp <id> 0x0 0x0 0x0 0x0` and `range before buffer <id> 0x0 0 ok` with no bytes.
+
+### Lines the hook writes besides the ones above
+```
+dx10_clamp 1
+ieee_mode 0
+async_compute 0
+module 13924678582697190711
+time_ms 200902
+passed_over 14                  # dispatches of this program the per-frame limit left out since its previous capture
+kyty_buffer <n> <4 V# dwords> <bound address> <bound size> <r|w|rw|-> <formatted 0|1>   # the renderer's own buffers, not plan ids
+table 1 0x104b65f260            # a table's address as resolved from the plan
+vsharp 3 0x46f9fb0 0x100010 0x30000 0x5204      # a buffer's V# as read at the plan's place
+index 0 53847                   # an index as read (decimal)
+kyty_image <id>                 # a GPU-written image starts at this buffer's address
+kyty_wrote 1 1                  # whether the renderer bound this written buffer for writing
+stall_us 39680 24751            # GPU-thread time of the before and after steps
+```
+
+`table`, `vsharp` and `index` lines are in evaluation order: static tables and buffers in file order, each index before the first buffer listed after it. These note lines do not raise `kdcap`; a reader must ignore keys it does not know.
+
+### Order of range lines
+Range lines are not in id order. A buffer that an index or an index-selected V# is read from is stored at that read, so its `range before` line comes before those of buffers listed ahead of it (in a stream-skinning manifest, buffer 3 precedes buffers 0, 1 and 2). The remaining `before` lines and all `after` lines follow the plan file's order. An index-selected buffer that is written gets an `after` range like any other.
+
+### Limits as implemented
+- `KYTY_DISPATCH_CAPTURE_PER_FRAME` (default 1): captures of one program in one frame. Dispatches beyond it are counted in the next capture's `passed_over` and do not count toward dropping the program. 0 captures nothing.
+
+`KYTY_DISPATCH_CAPTURE_PER_HASH` counts captures in which every range is `ok`. A capture with a range that is not `ok` is written once per program; its further dispatches are dropped before their buffers are copied (a holding buffer can still be copied when the range that is not `ok` is only found after the index was read), and after 32 dropped dispatches the program is closed. A dispatch whose buffers do not fit the byte budget is not captured and its program is closed; the budget is checked before a holding buffer is copied, against the buffers resolved up to then, and again once all are known.
+
+### Skinning programs: sizes seen in gameplay
+Stream skinning (10 plans, 8 seen): each dispatch appends to one of two byte-addressed streams, 52,428,800 bytes at 0xfb38650000 and 26,214,400 bytes at 0xfb3b850000 (58 of 61 dispatches wrote the first, 3 the second). It reads a 42,991,392-byte buffer of 48-byte records and the 3,145,728-byte buffer of descriptors that the indices select from. With both streams stored before and after, a capture is about 200 MB. The default 16 MiB range limit truncates the streams; `KYTY_DISPATCH_CAPTURE_RANGE=67108864` is enough.
+
+Strand skinning (5 plans): the written buffer at T0+0x2a0 is 94,371,840 bytes, and 4868af64ca36b676 and e65cf0ca070b789e also read a 182,452,224-byte buffer at T0+0x160. Use `KYTY_DISPATCH_CAPTURE_RANGE=201326592`; a capture is 235 to 238 MB, or 418 to 420 MB for those two.
+
+Of the 12,250 MiB of skin1 blobs, the after ranges are 4,575 MiB of which 1,256,797 bytes in 405 4-KiB pages differ from the before bytes; 71% of all stored pages are zero; the run holds 35,589 distinct non-zero pages (139 MiB). A later manifest version can therefore store an after range as the changed pages of its before range, leave out zero pages, and keep pages once per run by content, without changing what the replayer reconstructs.
+
 ## Images and samplers (proposed extension)
 
 Second scope: programs that also use images, still with every table and descriptor at a constant

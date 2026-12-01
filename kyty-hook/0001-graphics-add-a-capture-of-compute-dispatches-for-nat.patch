@@ -1,7 +1,7 @@
 From dd1118f55c6256951fa35520f4086bb31c14f664 Mon Sep 17 00:00:00 2001
 From: Arbiter Waldorff <rbwldrf@gmail.com>
 Date: Tue, 1 Dec 2026 00:43:53 +0000
-Subject: [PATCH] graphics: add a capture of compute dispatches for native
+Subject: [PATCH 1/2] graphics: add a capture of compute dispatches for native
  replay
 
 KYTY_DISPATCH_CAPTURE=<directory> records compute dispatches so that the

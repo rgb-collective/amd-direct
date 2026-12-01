@@ -1,0 +1,559 @@
+From 185383ccb46b64323647f668a5021ecb29f60b2c Mon Sep 17 00:00:00 2001
+From: Arbiter Waldorff <rbwldrf@gmail.com>
+Date: Tue, 1 Dec 2026 01:42:23 +0000
+Subject: [PATCH 2/2] graphics: capture dispatches that pick a descriptor by a
+ scalar index
+
+GTA VI's skinning programs do not find all their buffers at constant places:
+they read a dword from a table, or from a record of an instance buffer chosen
+by a user-data word, shift it left by four and load a V# at that offset from a
+buffer of descriptors. The plan file gets two line kinds for this, `I` for
+such an index and `V <id> I <index> <buffer>` for the buffer it selects, and
+the hook evaluates them in file order from the bytes it stores: the buffer an
+index or a V# is read from is copied first and read from that copy, so the
+values that locate further ranges are the ones in the blob. The product and
+the shift are 32-bit as the programs' s_mul_i32 and s_lshl_b32 are. A read
+outside the holding buffer's range, or from one that is unmapped or over the
+range limit, leaves the selected buffer unmapped. An index-selected buffer is
+a buffer like any other afterwards: stored once per range, and read again
+after the dispatch if it is written.
+
+The byte budget is checked before a holding buffer is copied, against the
+buffers resolved up to then, and again once all are known. A further
+incomplete capture of a program is dropped before a holding buffer is copied
+when the range that is not ok is already known.
+
+KYTY_DISPATCH_CAPTURE_PER_FRAME (default 1) is the number of captures of one
+program in one frame, which was fixed at one. A manifest gets `index` lines
+with the values read and a `passed_over` line with the dispatches of the
+program that this limit left out since its previous capture.
+
+Plan ids must fit 32 bits and may be defined once per kind and program; a
+line that breaks this rejects its program, as a reference to an id that is
+not defined yet does.
+
+A run with the fifteen skinning plans, a 64 MiB range limit and a 12 GiB
+budget took 66 dispatches of 13 programs in eight consecutive gameplay
+frames and held the GPU thread for 4.5 s in total. The 61 of the eight
+stream-skinning programs are complete, about 200 MB each. The five
+strand-skinning programs write a 90 MiB buffer, above that range limit, and
+have one incomplete capture each.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../host_gpu/renderer/dispatchCapture.cpp     | 307 ++++++++++++++----
+ 1 file changed, 252 insertions(+), 55 deletions(-)
+
+diff --git a/src/graphics/host_gpu/renderer/dispatchCapture.cpp b/src/graphics/host_gpu/renderer/dispatchCapture.cpp
+index a3a0f9ee..42e08e10 100644
+--- a/src/graphics/host_gpu/renderer/dispatchCapture.cpp
++++ b/src/graphics/host_gpu/renderer/dispatchCapture.cpp
+@@ -12,7 +12,19 @@
+ //   T <id> T <table> <offset> <begin> <end>   table whose address is stored at <table> + <offset>
+ //   V <id> T <table> <offset> <r|w|rw> buffer whose V# (4 dwords) is at <table> + <offset>
+ //   V <id> U <word> <r|w|rw>           buffer whose V# is user-data words <word>..<word>+3
++//   I <id> T <table> <offset>          index: the dword at <table> + <offset>
++//   I <id> B <buffer> <offset> U <word> <mul>   index: the dword at <buffer>'s base +
++//                                      user-data word <word> * <mul> + <offset>
++//   V <id> I <index> <buffer> <r|w|rw> buffer whose V# is the 16 bytes at <buffer>'s base +
++//                                      (<index> << 4): an entry of a buffer of descriptors
+ //   E                                  ends the program
++// Lines are evaluated in file order, and a line refers only to tables, buffers and indices listed
++// before it. An id is below 2^32 and names one table, one buffer or one index of its program. The
++// product and the shift are 32-bit, as the program's s_mul_i32 and s_lshl_b32 are; the constant
++// is added to the product without wrapping, as the load's immediate offset is. An index or an
++// indexed V# is read from the stored copy of its buffer. A read that fails or lies outside that
++// buffer's range leaves the buffer that depends on it unmapped, and so does a buffer of
++// descriptors that is over the range limit.
+ //
+ // Each captured dispatch becomes <directory>/<seq>_<hash>.txt and .bin. The text holds one
+ // `key values` line per register, then `range <before|after> <table|buffer|args> <id> <address>
+@@ -20,14 +32,16 @@
+ // are every table (the 4 KiB pages covering its window plus 64 bytes), every buffer and the
+ // arguments of an indirect dispatch; after ranges are the written buffers once the host GPU has
+ // executed the dispatch. A range with the phase, address and size of an earlier one of the same
+-// dispatch is not stored again: its line carries the earlier offset.
++// dispatch is not stored again: its line carries the earlier offset. A buffer that an index or an
++// indexed V# is read from is stored at that read, so its line can precede those of buffers listed
++// before it.
+ //
+ // `kind` is how the renderer was asked to dispatch. The command processor reads the arguments of
+ // an indirect packet that uses thread dimensions itself and issues a direct dispatch, so such a
+ // packet is recorded as `direct` with the counts it read and without an args range.
+ //
+ // Further lines are notes for explaining a mismatch:
+-//   table <id> <address>, vsharp <id> <4 dwords>   as resolved from the plan
++//   table <id> <address>, vsharp <id> <4 dwords>, index <id> <value>   as resolved from the plan
+ //   kyty_buffer <index> <4 V# dwords> <bound address> <bound size> <r|w|rw|-> <formatted 0|1>
+ //       per buffer of the renderer's translation. The index is the renderer's own, not a plan
+ //       id, and a descriptor the translation loads as scalars or does not use can be null here
+@@ -36,17 +50,21 @@
+ //   kyty_image <id>       a GPU-written image starts at this plan buffer's address, so the bytes
+ //                         captured from guest memory may not be what the host shader read
+ //   kyty_wrote <id> <0|1> whether the renderer bound a written buffer's range for writing
++//   passed_over <count>   dispatches of the program that the per-frame limit left out since its
++//                         previous capture
+ //   stall_us <before> <after>   the time the two steps held the GPU thread
+ //
+ // Limits: KYTY_DISPATCH_CAPTURE_PLANS (plan file, default <directory>/plans.txt), _MAX (dispatches,
+-// default 200), _PER_HASH (default 3), _BYTES (all blobs, default 512 MiB), _RANGE (one range,
+-// default 16 MiB), _FROM_FRAME and _AFTER_SECS (dispatches before that frame, or that many seconds
+-// after startup, are skipped). Values are plain decimal or 0x hex numbers.
++// default 200), _PER_HASH (default 3), _PER_FRAME (captures of one program in one frame, default
++// 1), _BYTES (all blobs, default 512 MiB), _RANGE (one range, default 16 MiB), _FROM_FRAME and
++// _AFTER_SECS (dispatches before that frame, or that many seconds after startup, are skipped).
++// Values are plain decimal or 0x hex numbers.
+ //
+-// A program is captured at most once per frame, so its captures spread over frames. _PER_HASH
+-// counts captures in which every range is ok. A capture with a range that is not ok is written
+-// once per program, to show why it cannot be replayed; further ones are dropped before their
+-// buffers are copied. A dispatch that needs more bytes than the budget has left is not captured,
++// A program is captured at most _PER_FRAME times per frame, so its captures spread over frames.
++// _PER_HASH counts captures in which every range is ok. A capture with a range that is not ok is
++// written once per program, to show why it cannot be replayed; further ones are dropped before
++// their buffers are copied, other than a buffer an index was read from before the range that is
++// not ok was found. A dispatch that needs more bytes than the budget has left is not captured,
+ // and its program is dropped: `truncated` only ever means a range over the range limit. Capture
+ // stops at the dispatch limit or when no program is left. It refuses a directory that already
+ // holds captures.
+@@ -114,20 +132,36 @@ struct PlanTable {
+ struct PlanBuffer {
+ 	uint32_t id       = 0;
+ 	bool     in_table = false;
+-	uint32_t source   = 0;
++	bool     indexed  = false; // The V# is an entry of another buffer, chosen by an index.
++	uint32_t source   = 0;     // User-data word, or the index in Plan::tables or Plan::buffers.
+ 	uint64_t offset   = 0;
++	uint32_t index    = 0; // In Plan::indices, of an indexed buffer.
+ 	bool     read     = false;
+ 	bool     written  = false;
+ };
+ 
++// A dword the program reads and shifts into the offset of a V# inside a buffer of descriptors.
++struct PlanIndex {
++	uint32_t id        = 0;
++	bool     in_buffer = false; // The dword is in a buffer, not in a table.
++	uint32_t source    = 0;     // Index in Plan::tables or Plan::buffers.
++	uint64_t offset    = 0;
++	uint32_t word      = 0; // In a buffer: the user-data word that is multiplied by `mul`.
++	uint32_t mul       = 0;
++	size_t   buffers   = 0; // Buffers listed before it.
++};
++
+ struct Plan {
+ 	std::vector<PlanTable>  tables;
+ 	std::vector<PlanBuffer> buffers;
+-	uint32_t                complete   = 0; // Captures with every range ok.
+-	uint32_t                incomplete = 0;
+-	uint32_t                skipped    = 0;
+-	int64_t                 frame      = -1; // Of the last capture.
+-	bool                    closed     = false;
++	std::vector<PlanIndex>  indices;
++	uint32_t                complete    = 0; // Captures with every range ok.
++	uint32_t                incomplete  = 0;
++	uint32_t                skipped     = 0;
++	int64_t                 frame       = -1; // Of the last capture.
++	uint32_t                in_frame    = 0;  // Captures in that frame.
++	uint32_t                passed_over = 0;  // Dispatches the per-frame limit left out since.
++	bool                    closed      = false;
+ };
+ 
+ enum class Status { Ok, Unmapped, Truncated };
+@@ -143,12 +177,19 @@ const char* Name(Status status) {
+ 
+ // A plan buffer as one dispatch resolved it.
+ struct PlannedBuffer {
+-	uint32_t id      = 0;
+-	uint64_t address = 0;
+-	uint64_t size    = 0;
+-	bool     known   = false; // Its V# could be read.
+-	bool     written = false;
+-	Status   before  = Status::Unmapped;
++	uint32_t id       = 0;
++	uint64_t address  = 0;
++	uint64_t size     = 0;
++	bool     known    = false; // Its V# could be read.
++	bool     written  = false;
++	bool     captured = false; // Its before range is in the manifest.
++	Status   before   = Status::Unmapped;
++};
++
++// A plan index as one dispatch resolved it.
++struct Index {
++	uint32_t value = 0;
++	bool     known = false;
+ };
+ 
+ // Bytes of one range in the blob.
+@@ -181,13 +222,16 @@ struct Pending {
+ 	std::vector<Stored>        stored;
+ 	std::vector<Table>         tables;
+ 	std::vector<PlannedBuffer> buffers;
+-	int64_t                    before_us = 0;
++	std::vector<Index>         indices;
++	bool                       over_budget = false; // Found while reading an index or its V#.
++	int64_t                    before_us   = 0;
+ };
+ 
+ struct Settings {
+ 	std::string directory;
+ 	uint64_t    max_dispatches = 200;
+ 	uint64_t    per_hash       = 3;
++	uint64_t    per_frame      = 1;
+ 	uint64_t    max_bytes      = 512 * MiB;
+ 	uint64_t    max_range      = 16 * MiB;
+ 	uint64_t    from_frame     = 0;
+@@ -247,11 +291,18 @@ void Append(std::string& text, fmt::format_string<Args...> format, Args&&... arg
+ 	fmt::format_to(std::back_inserter(text), format, std::forward<Args>(args)...);
+ }
+ 
++// Parses the id a line defines: a 32-bit number that no earlier line of its kind has.
++template <typename T>
++bool ParseId(std::string_view word, const std::vector<T>& listed, uint64_t& id) {
++	return ParseNumber(word, id) && id <= UINT32_MAX &&
++	       std::ranges::find(listed, id, &T::id) == listed.end();
++}
++
+ bool ParseTable(const std::vector<std::string>& words, Plan& plan) {
+ 	PlanTable table;
+ 	uint64_t  id     = 0;
+ 	uint64_t  source = 0;
+-	if (words.size() < 6 || !ParseNumber(words[1], id) || !ParseNumber(words[3], source)) {
++	if (words.size() < 6 || !ParseId(words[1], plan.tables, id) || !ParseNumber(words[3], source)) {
+ 		return false;
+ 	}
+ 	size_t window = 4;
+@@ -282,7 +333,8 @@ bool ParseBuffer(const std::vector<std::string>& words, Plan& plan) {
+ 	PlanBuffer buffer;
+ 	uint64_t   id     = 0;
+ 	uint64_t   source = 0;
+-	if (words.size() < 5 || !ParseNumber(words[1], id) || !ParseNumber(words[3], source)) {
++	if (words.size() < 5 || !ParseId(words[1], plan.buffers, id) ||
++	    !ParseNumber(words[3], source)) {
+ 		return false;
+ 	}
+ 	if (words[2] == "T") {
+@@ -293,6 +345,19 @@ bool ParseBuffer(const std::vector<std::string>& words, Plan& plan) {
+ 		}
+ 		buffer.in_table = true;
+ 		buffer.source   = static_cast<uint32_t>(table - plan.tables.begin());
++	} else if (words[2] == "I") {
++		uint64_t   holder = 0;
++		const auto index  = std::ranges::find(plan.indices, source, &PlanIndex::id);
++		if (words.size() != 6 || index == plan.indices.end() || !ParseNumber(words[4], holder)) {
++			return false;
++		}
++		const auto descriptors = std::ranges::find(plan.buffers, holder, &PlanBuffer::id);
++		if (descriptors == plan.buffers.end()) {
++			return false;
++		}
++		buffer.indexed = true;
++		buffer.index   = static_cast<uint32_t>(index - plan.indices.begin());
++		buffer.source  = static_cast<uint32_t>(descriptors - plan.buffers.begin());
+ 	} else if (words[2] == "U" && words.size() == 5 && source + 3 < UserDataWords) {
+ 		buffer.source = static_cast<uint32_t>(source);
+ 	} else {
+@@ -309,6 +374,43 @@ bool ParseBuffer(const std::vector<std::string>& words, Plan& plan) {
+ 	return true;
+ }
+ 
++bool ParseIndex(const std::vector<std::string>& words, Plan& plan) {
++	PlanIndex index;
++	uint64_t  id     = 0;
++	uint64_t  source = 0;
++	if (words.size() < 5 || !ParseId(words[1], plan.indices, id) ||
++	    !ParseNumber(words[3], source) || !ParseNumber(words[4], index.offset)) {
++		return false;
++	}
++	if (words[2] == "T") {
++		const auto table = std::ranges::find(plan.tables, source, &PlanTable::id);
++		if (words.size() != 5 || table == plan.tables.end() || index.offset > TableWindowMax) {
++			return false;
++		}
++		index.source = static_cast<uint32_t>(table - plan.tables.begin());
++	} else if (words[2] == "B") {
++		// The multiplier and the constant are 32-bit operands of the program's code.
++		uint64_t   word   = 0;
++		uint64_t   mul    = 0;
++		const auto buffer = std::ranges::find(plan.buffers, source, &PlanBuffer::id);
++		if (words.size() != 8 || buffer == plan.buffers.end() || words[5] != "U" ||
++		    !ParseNumber(words[6], word) || word >= UserDataWords || !ParseNumber(words[7], mul) ||
++		    mul > UINT32_MAX || index.offset > UINT32_MAX) {
++			return false;
++		}
++		index.in_buffer = true;
++		index.source    = static_cast<uint32_t>(buffer - plan.buffers.begin());
++		index.word      = static_cast<uint32_t>(word);
++		index.mul       = static_cast<uint32_t>(mul);
++	} else {
++		return false;
++	}
++	index.id      = static_cast<uint32_t>(id);
++	index.buffers = plan.buffers.size();
++	plan.indices.push_back(index);
++	return true;
++}
++
+ // Returns the number of program blocks that could not be used. A program that writes no buffer
+ // leaves nothing to compare and is counted in `unwritten` instead of being loaded.
+ size_t LoadPlans(const std::string& path, size_t& unwritten) {
+@@ -345,6 +447,8 @@ size_t LoadPlans(const std::string& path, size_t& unwritten) {
+ 			valid = valid && ParseTable(words, plan);
+ 		} else if (words[0] == "V" && open) {
+ 			valid = valid && ParseBuffer(words, plan);
++		} else if (words[0] == "I" && open) {
++			valid = valid && ParseIndex(words, plan);
+ 		} else {
+ 			valid = false;
+ 		}
+@@ -402,6 +506,7 @@ void Start() {
+ 	}
+ 	g_settings.max_dispatches = EnvNumber("KYTY_DISPATCH_CAPTURE_MAX", g_settings.max_dispatches);
+ 	g_settings.per_hash       = EnvNumber("KYTY_DISPATCH_CAPTURE_PER_HASH", g_settings.per_hash);
++	g_settings.per_frame      = EnvNumber("KYTY_DISPATCH_CAPTURE_PER_FRAME", g_settings.per_frame);
+ 	g_settings.max_bytes      = EnvNumber("KYTY_DISPATCH_CAPTURE_BYTES", g_settings.max_bytes);
+ 	g_settings.max_range      = EnvNumber("KYTY_DISPATCH_CAPTURE_RANGE", g_settings.max_range);
+ 	g_settings.from_frame = EnvNumber("KYTY_DISPATCH_CAPTURE_FROM_FRAME", g_settings.from_frame);
+@@ -417,17 +522,19 @@ void Start() {
+ 	             "written buffer)\n",
+ 	             g_settings.directory.c_str(), g_plans.size(), path.c_str(), rejected, unwritten);
+ 	std::fprintf(stderr,
+-	             "DispatchCapture: limits: %llu dispatches, %llu per program, %llu bytes, %llu per "
+-	             "range, from frame %llu, after %llu s\n",
++	             "DispatchCapture: limits: %llu dispatches, %llu per program, %llu per program and "
++	             "frame, %llu bytes, %llu per range, from frame %llu, after %llu s\n",
+ 	             static_cast<unsigned long long>(g_settings.max_dispatches),
+ 	             static_cast<unsigned long long>(g_settings.per_hash),
++	             static_cast<unsigned long long>(g_settings.per_frame),
+ 	             static_cast<unsigned long long>(g_settings.max_bytes),
+ 	             static_cast<unsigned long long>(g_settings.max_range),
+ 	             static_cast<unsigned long long>(g_settings.from_frame),
+ 	             static_cast<unsigned long long>(g_settings.after_secs));
+ 	if (HoldsCaptures(g_settings.directory)) {
+ 		Stop("the directory already holds captures");
+-	} else if (g_plans.empty() || g_settings.max_dispatches == 0 || g_settings.per_hash == 0) {
++	} else if (g_plans.empty() || g_settings.max_dispatches == 0 || g_settings.per_hash == 0 ||
++	           g_settings.per_frame == 0) {
+ 		Stop("nothing to capture");
+ 	}
+ }
+@@ -593,6 +700,96 @@ bool FirstWithRange(const std::vector<PlannedBuffer>& buffers, size_t index, boo
+ 	                    });
+ }
+ 
++// The bytes the buffers resolved so far add to the blob at most, before and after.
++uint64_t BufferBytes(const Pending& record) {
++	uint64_t needed = 0;
++	for (size_t i = 0; i < record.buffers.size(); ++i) {
++		const auto& buffer = record.buffers[i];
++		if (!buffer.known || buffer.size > g_settings.max_range) {
++			continue;
++		}
++		const bool stored =
++		    buffer.captured || FindStored(record, false, buffer.address, buffer.size) != nullptr;
++		needed += !stored && FirstWithRange(record.buffers, i, false) ? buffer.size : 0;
++		needed += buffer.written && FirstWithRange(record.buffers, i, true) ? buffer.size : 0;
++	}
++	return needed;
++}
++
++// Whether the byte budget has room for the blob so far and `bytes` more.
++bool Fits(const Pending& record, uint64_t bytes) {
++	const auto used = g_bytes + record.blob.size();
++	return used <= g_settings.max_bytes && bytes <= g_settings.max_bytes - used;
++}
++
++// Stores a buffer's bytes as they are before the dispatch and notes an image over them.
++void CaptureBefore(RenderContext& context, Pending& record, PlannedBuffer& buffer) {
++	if (buffer.captured) {
++		return;
++	}
++	buffer.captured = true;
++	if (!buffer.known) {
++		AppendRange(record, false, "buffer", buffer.id, 0, 0, Status::Unmapped, record.blob.size());
++		return;
++	}
++	buffer.before =
++	    CaptureRange(context, record, false, "buffer", buffer.id, buffer.address, buffer.size);
++	if (buffer.before == Status::Ok && buffer.size != 0 &&
++	    context.GetTextureCache().FindImageFromRange(buffer.address, buffer.size)) {
++		Append(record.header, "kyty_image {}\n", buffer.id);
++	}
++}
++
++// Reads from a buffer by its stored copy, so the values used to find further ranges are the ones
++// in the blob, and stores the buffer for that if it is not stored yet. A read outside the buffer's
++// range fails. A buffer is not stored for a capture that is already known to be dropped: one
++// whose buffers resolved so far do not fit the byte budget, or a further incomplete one.
++bool ReadBuffer(RenderContext& context, Pending& record, PlannedBuffer& buffer, uint64_t offset,
++                void* data, uint64_t size) {
++	if (!buffer.known || buffer.size > g_settings.max_range || offset > buffer.size ||
++	    size > buffer.size - offset) {
++		return false;
++	}
++	if (!buffer.captured) {
++		if (!Fits(record, BufferBytes(record))) {
++			record.over_budget = true;
++			return false;
++		}
++		if (!record.whole && record.plan->incomplete >= IncompleteLimit) {
++			return false;
++		}
++		CaptureBefore(context, record, buffer);
++	}
++	const auto* stored = FindStored(record, false, buffer.address, buffer.size);
++	if (buffer.before != Status::Ok || stored == nullptr) {
++		return false;
++	}
++	std::memcpy(data, record.blob.data() + stored->offset + offset, size);
++	return true;
++}
++
++// Evaluates the indices that the plan lists before its buffer number `buffers` and that `next`
++// has not passed yet.
++void EvaluateIndices(RenderContext& context, Pending& record, const uint32_t* user_data,
++                     size_t buffers, size_t& next) {
++	const auto& plan = *record.plan;
++	for (; next < plan.indices.size() && plan.indices[next].buffers <= buffers; ++next) {
++		const auto& source = plan.indices[next];
++		auto&       index  = record.indices[next];
++		if (source.in_buffer) {
++			const uint64_t offset = uint64_t {user_data[source.word] * source.mul} + source.offset;
++			index.known = ReadBuffer(context, record, record.buffers[source.source], offset,
++			                         &index.value, sizeof(index.value));
++		} else {
++			index.known = ReadTable(context, record, record.tables[source.source], source.offset,
++			                        &index.value, sizeof(index.value));
++		}
++		if (index.known) {
++			Append(record.header, "index {} {}\n", source.id, index.value);
++		}
++	}
++}
++
+ void AppendRegisters(std::string& text, int64_t frame, const HW::ComputeShaderInfo& regs,
+                      const ShaderComputeInputInfo& input, uint32_t mode, const uint32_t* dims) {
+ 	const auto& cs       = regs.cs_regs;
+@@ -683,21 +880,27 @@ void Before(RenderContext& context, const HW::ComputeShaderInfo& regs,
+ 	}
+ 	const auto hash  = input.stage.module->info.shader_hash;
+ 	const auto found = g_plans.find(hash);
+-	if (found == g_plans.end() || found->second.closed || found->second.frame == frame) {
++	if (found == g_plans.end() || found->second.closed) {
++		return;
++	}
++	auto& plan = found->second;
++	if (plan.frame == frame && plan.in_frame >= g_settings.per_frame) {
++		plan.passed_over++;
+ 		return;
+ 	}
+ 	const auto started = Clock::now();
+-	auto&      plan    = found->second;
+ 	record.plan        = &plan;
+ 	record.hash        = hash;
+ 	record.frame       = frame;
+ 	record.whole       = true;
++	record.over_budget = false;
+ 	record.header.clear();
+ 	record.ranges.clear();
+ 	record.blob.clear();
+ 	record.stored.clear();
+ 	record.buffers.clear();
+ 	record.tables.assign(plan.tables.size(), {});
++	record.indices.assign(plan.indices.size(), {});
+ 
+ 	// A direct dispatch's counts are threads when the packet asked for thread dimensions, and
+ 	// are then kept beside the group counts derived from them.
+@@ -720,6 +923,7 @@ void Before(RenderContext& context, const HW::ComputeShaderInfo& regs,
+ 		dims = arguments;
+ 	}
+ 	AppendRegisters(record.header, frame, regs, input, mode, dims);
++	Append(record.header, "passed_over {}\n", plan.passed_over);
+ 	AppendResolvedBuffers(record.header, input, bindings);
+ 
+ 	const auto* user_data = regs.cs_user_sgpr.value;
+@@ -737,12 +941,19 @@ void Before(RenderContext& context, const HW::ComputeShaderInfo& regs,
+ 		Append(record.header, "table {} 0x{:x}\n", source.id, table.address);
+ 		CaptureTable(context, record, source, table);
+ 	}
++	size_t next_index = 0;
+ 	for (const auto& source: plan.buffers) {
+ 		uint32_t      words[4] = {};
+ 		PlannedBuffer buffer {.id = source.id, .known = true, .written = source.written};
++		EvaluateIndices(context, record, user_data, record.buffers.size(), next_index);
+ 		if (source.in_table) {
+ 			buffer.known = ReadTable(context, record, record.tables[source.source], source.offset,
+ 			                         words, sizeof(words));
++		} else if (source.indexed) {
++			const auto& index = record.indices[source.index];
++			buffer.known =
++			    index.known && ReadBuffer(context, record, record.buffers[source.source],
++			                              uint64_t {index.value << 4u}, words, sizeof(words));
+ 		} else {
+ 			std::memcpy(words, user_data + source.source, sizeof(words));
+ 		}
+@@ -755,23 +966,14 @@ void Before(RenderContext& context, const HW::ComputeShaderInfo& regs,
+ 			Append(record.header, "vsharp {} 0x{:x} 0x{:x} 0x{:x} 0x{:x}\n", source.id, words[0],
+ 			       words[1], words[2], words[3]);
+ 		}
++		record.whole = record.whole && buffer.known && buffer.size <= g_settings.max_range;
+ 		record.buffers.push_back(buffer);
+ 	}
++	EvaluateIndices(context, record, user_data, record.buffers.size(), next_index);
+ 
+-	// The bytes the buffers add at most, before and after, so that the dispatch is either
+-	// captured within the byte budget or not at all.
+-	uint64_t needed = 0;
+-	for (size_t i = 0; i < record.buffers.size(); ++i) {
+-		const auto& buffer = record.buffers[i];
+-		if (!buffer.known || buffer.size > g_settings.max_range) {
+-			record.whole = false;
+-			continue;
+-		}
+-		needed += FirstWithRange(record.buffers, i, false) ? buffer.size : 0;
+-		needed += buffer.written && FirstWithRange(record.buffers, i, true) ? buffer.size : 0;
+-	}
+-	const auto used = g_bytes + record.blob.size();
+-	if (used > g_settings.max_bytes || needed > g_settings.max_bytes - used) {
++	// The dispatch is either captured within the byte budget or not at all.
++	const auto needed = BufferBytes(record);
++	if (record.over_budget || !Fits(record, needed)) {
+ 		std::fprintf(stderr,
+ 		             "DispatchCapture: %016llx dropped, %llu more bytes do not fit the budget\n",
+ 		             static_cast<unsigned long long>(hash),
+@@ -785,17 +987,7 @@ void Before(RenderContext& context, const HW::ComputeShaderInfo& regs,
+ 	}
+ 
+ 	for (auto& buffer: record.buffers) {
+-		if (!buffer.known) {
+-			AppendRange(record, false, "buffer", buffer.id, 0, 0, Status::Unmapped,
+-			            record.blob.size());
+-			continue;
+-		}
+-		buffer.before =
+-		    CaptureRange(context, record, false, "buffer", buffer.id, buffer.address, buffer.size);
+-		if (buffer.before == Status::Ok && buffer.size != 0 &&
+-		    context.GetTextureCache().FindImageFromRange(buffer.address, buffer.size)) {
+-			Append(record.header, "kyty_image {}\n", buffer.id);
+-		}
++		CaptureBefore(context, record, buffer);
+ 	}
+ 	if (!record.whole && plan.incomplete >= IncompleteLimit) {
+ 		Skip(plan);
+@@ -852,7 +1044,12 @@ void After(RenderContext& context) {
+ 	auto& plan = *record.plan;
+ 	g_captured++;
+ 	g_bytes += record.blob.size();
+-	plan.frame = record.frame;
++	if (plan.frame != record.frame) {
++		plan.frame    = record.frame;
++		plan.in_frame = 0;
++	}
++	plan.in_frame++;
++	plan.passed_over = 0;
+ 	(record.whole ? plan.complete : plan.incomplete)++;
+ 	if (g_captured >= g_settings.max_dispatches) {
+ 		Stop("dispatch limit reached");
+-- 
+2.53.0
+
