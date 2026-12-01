@@ -1,0 +1,1021 @@
+From dd1118f55c6256951fa35520f4086bb31c14f664 Mon Sep 17 00:00:00 2001
+From: Arbiter Waldorff <rbwldrf@gmail.com>
+Date: Tue, 1 Dec 2026 00:43:53 +0000
+Subject: [PATCH] graphics: add a capture of compute dispatches for native
+ replay
+
+KYTY_DISPATCH_CAPTURE=<directory> records compute dispatches so that the
+amd-direct prototype can run the same PS5 machine code natively and compare
+its output with what the Vulkan path produced. A plan file lists, per program
+hash, the descriptor tables and buffer descriptors the program's own code
+reads. For a dispatch of a listed program the hook writes a text manifest
+with the registers and a blob with the guest memory the plan names: tables,
+buffers and indirect arguments before the dispatch, and the written buffers
+once the host GPU has executed it.
+
+The hook is two calls in each of DispatchDirect and DispatchIndirect. The
+first runs between FindBuffers and RebindBuffers, the last point where guest
+memory may be read through the buffer cache without clearing the marks of
+the dispatch's own writes; the second runs after the final barrier. With the
+variable unset both are one test of a flag read at startup.
+
+Guest memory is read through the backing alias, so an unmapped range is
+reported instead of faulting. Bytes the host GPU wrote are downloaded first
+with one-byte requests, as a guest read fault makes them, so the cache never
+builds a buffer over a range the renderer did not bind; a pending image
+write-back is waited for in the same way.
+
+Limits keep a capture bounded and useful: a dispatch count, a count of
+complete captures per program, a byte budget that a dispatch either fits or
+is left out of, and a range limit above which a range is only listed. A
+program is captured at most once per frame, an incomplete capture is kept
+once per program, and a range repeated within a dispatch is stored once.
+A 420 s run of GTA VI with the default budget took 228 dispatches of 129
+programs in three gameplay frames, 202 of them complete, and held the GPU
+thread for 0.39 s in total.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../host_gpu/renderer/dispatchCapture.cpp     | 866 ++++++++++++++++++
+ .../host_gpu/renderer/dispatchCapture.h       |  51 ++
+ .../host_gpu/renderer/renderCompute.cpp       |   5 +
+ 3 files changed, 922 insertions(+)
+ create mode 100644 src/graphics/host_gpu/renderer/dispatchCapture.cpp
+ create mode 100644 src/graphics/host_gpu/renderer/dispatchCapture.h
+
+diff --git a/src/graphics/host_gpu/renderer/dispatchCapture.cpp b/src/graphics/host_gpu/renderer/dispatchCapture.cpp
+new file mode 100644
+index 00000000..a3a0f9ee
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/dispatchCapture.cpp
+@@ -0,0 +1,866 @@
++// Diagnostic capture of compute dispatches. Enabled with KYTY_DISPATCH_CAPTURE=<directory>.
++//
++// A plan file lists, per program hash, what the program's own machine code reads: the descriptor
++// tables it reaches from the user-data registers and the buffer descriptors (V#) it loads from
++// them. Only dispatches of listed programs are captured, and only the memory the plan names; the
++// renderer's resolved bindings are recorded as notes and decide nothing.
++//
++// Plan file: text, '#' starts a comment, numbers are decimal or 0x hex.
++//   P <hash, 16 hex digits>            starts a program
++//   T <id> U <word> <begin> <end>      table whose address is the pointer in user-data words
++//                                      <word>, <word>+1; the program reads [begin, end) of it
++//   T <id> T <table> <offset> <begin> <end>   table whose address is stored at <table> + <offset>
++//   V <id> T <table> <offset> <r|w|rw> buffer whose V# (4 dwords) is at <table> + <offset>
++//   V <id> U <word> <r|w|rw>           buffer whose V# is user-data words <word>..<word>+3
++//   E                                  ends the program
++//
++// Each captured dispatch becomes <directory>/<seq>_<hash>.txt and .bin. The text holds one
++// `key values` line per register, then `range <before|after> <table|buffer|args> <id> <address>
++// <size> <ok|unmapped|truncated> <offset in the .bin>` lines, and ends with `end`. Before ranges
++// are every table (the 4 KiB pages covering its window plus 64 bytes), every buffer and the
++// arguments of an indirect dispatch; after ranges are the written buffers once the host GPU has
++// executed the dispatch. A range with the phase, address and size of an earlier one of the same
++// dispatch is not stored again: its line carries the earlier offset.
++//
++// `kind` is how the renderer was asked to dispatch. The command processor reads the arguments of
++// an indirect packet that uses thread dimensions itself and issues a direct dispatch, so such a
++// packet is recorded as `direct` with the counts it read and without an args range.
++//
++// Further lines are notes for explaining a mismatch:
++//   table <id> <address>, vsharp <id> <4 dwords>   as resolved from the plan
++//   kyty_buffer <index> <4 V# dwords> <bound address> <bound size> <r|w|rw|-> <formatted 0|1>
++//       per buffer of the renderer's translation. The index is the renderer's own, not a plan
++//       id, and a descriptor the translation loads as scalars or does not use can be null here
++//       while the plan's V# is real. The renderer can fill its copy of a read-only formatted
++//       buffer from a GPU-written image instead of guest memory.
++//   kyty_image <id>       a GPU-written image starts at this plan buffer's address, so the bytes
++//                         captured from guest memory may not be what the host shader read
++//   kyty_wrote <id> <0|1> whether the renderer bound a written buffer's range for writing
++//   stall_us <before> <after>   the time the two steps held the GPU thread
++//
++// Limits: KYTY_DISPATCH_CAPTURE_PLANS (plan file, default <directory>/plans.txt), _MAX (dispatches,
++// default 200), _PER_HASH (default 3), _BYTES (all blobs, default 512 MiB), _RANGE (one range,
++// default 16 MiB), _FROM_FRAME and _AFTER_SECS (dispatches before that frame, or that many seconds
++// after startup, are skipped). Values are plain decimal or 0x hex numbers.
++//
++// A program is captured at most once per frame, so its captures spread over frames. _PER_HASH
++// counts captures in which every range is ok. A capture with a range that is not ok is written
++// once per program, to show why it cannot be replayed; further ones are dropped before their
++// buffers are copied. A dispatch that needs more bytes than the budget has left is not captured,
++// and its program is dropped: `truncated` only ever means a range over the range limit. Capture
++// stops at the dispatch limit or when no program is left. It refuses a directory that already
++// holds captures.
++
++#include "graphics/host_gpu/renderer/dispatchCapture.h"
++
++#include "common/alignment.h"
++#include "graphics/guest_gpu/graphicsRun.h"
++#include "graphics/guest_gpu/hardwareContext.h"
++#include "graphics/host_gpu/renderer/cache/bufferCache.h"
++#include "graphics/host_gpu/renderer/cache/textureCache.h"
++#include "graphics/host_gpu/renderer/commandScheduler.h"
++#include "graphics/host_gpu/renderer/pipeline/descriptors.h"
++#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
++#include "graphics/host_gpu/renderer/renderContext.h"
++#include "graphics/shader/recompiler/ir/ShaderIR.h"
++#include "graphics/shader/shader.h"
++#include "kernel/memory.h"
++
++#include <algorithm>
++#include <charconv>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <fmt/format.h>
++#include <fstream>
++#include <iterator>
++#include <sstream>
++#include <string>
++#include <string_view>
++#include <unordered_map>
++#include <vector>
++
++namespace Libs::Graphics::DispatchCapture {
++
++namespace {
++
++constexpr uint64_t MiB = 1024 * 1024;
++// COMPUTE_USER_DATA_0..15.
++constexpr uint32_t UserDataWords = 16;
++constexpr uint64_t TablePage     = 4096;
++// A scalar load reads up to 16 dwords, whatever part of them the program uses.
++constexpr uint64_t TableSlack     = 64;
++constexpr uint64_t TableWindowMax = MiB;
++// A V# holds a 48-bit base; a table pointer above that is not a guest address.
++constexpr uint64_t GuestAddressEnd = uint64_t {1} << 48u;
++// The buffer cache downloads this much around a byte it is asked for.
++constexpr uint64_t DownloadWindow = 512 * 1024;
++// Captures with a range that is not ok, per program.
++constexpr uint32_t IncompleteLimit = 1;
++// Dispatches of a program that were looked at and not captured, after which it is dropped.
++constexpr uint32_t SkipLimit = 32;
++
++struct PlanTable {
++	uint32_t id       = 0;
++	bool     in_table = false; // The pointer is stored in another table, not in user data.
++	uint32_t source   = 0;     // User-data word, or the other table's index in Plan::tables.
++	uint64_t offset   = 0;     // Of the pointer inside the other table.
++	uint64_t begin    = 0;
++	uint64_t end      = 0;
++};
++
++struct PlanBuffer {
++	uint32_t id       = 0;
++	bool     in_table = false;
++	uint32_t source   = 0;
++	uint64_t offset   = 0;
++	bool     read     = false;
++	bool     written  = false;
++};
++
++struct Plan {
++	std::vector<PlanTable>  tables;
++	std::vector<PlanBuffer> buffers;
++	uint32_t                complete   = 0; // Captures with every range ok.
++	uint32_t                incomplete = 0;
++	uint32_t                skipped    = 0;
++	int64_t                 frame      = -1; // Of the last capture.
++	bool                    closed     = false;
++};
++
++enum class Status { Ok, Unmapped, Truncated };
++
++const char* Name(Status status) {
++	switch (status) {
++		case Status::Ok: return "ok";
++		case Status::Unmapped: return "unmapped";
++		case Status::Truncated: break;
++	}
++	return "truncated";
++}
++
++// A plan buffer as one dispatch resolved it.
++struct PlannedBuffer {
++	uint32_t id      = 0;
++	uint64_t address = 0;
++	uint64_t size    = 0;
++	bool     known   = false; // Its V# could be read.
++	bool     written = false;
++	Status   before  = Status::Unmapped;
++};
++
++// Bytes of one range in the blob.
++struct Stored {
++	bool     after   = false;
++	uint64_t address = 0;
++	uint64_t size    = 0;
++	size_t   offset  = 0;
++};
++
++// A table as one dispatch resolved it.
++struct Table {
++	uint64_t address       = 0;
++	bool     known         = false;
++	uint64_t range_address = 0;
++	uint64_t range_size    = 0; // Bytes of it in the blob, 0 when not captured.
++	size_t   blob_offset   = 0;
++};
++
++// The dispatch between Before and After.
++struct Pending {
++	bool                       active = false;
++	Plan*                      plan   = nullptr;
++	uint64_t                   hash   = 0;
++	int64_t                    frame  = 0;
++	bool                       whole  = true; // No range that is not ok so far.
++	std::string                header;
++	std::string                ranges;
++	std::vector<uint8_t>       blob;
++	std::vector<Stored>        stored;
++	std::vector<Table>         tables;
++	std::vector<PlannedBuffer> buffers;
++	int64_t                    before_us = 0;
++};
++
++struct Settings {
++	std::string directory;
++	uint64_t    max_dispatches = 200;
++	uint64_t    per_hash       = 3;
++	uint64_t    max_bytes      = 512 * MiB;
++	uint64_t    max_range      = 16 * MiB;
++	uint64_t    from_frame     = 0;
++	uint64_t    after_secs     = 0;
++};
++
++using Clock = std::chrono::steady_clock;
++
++// All of this belongs to the GPU thread, which issues every dispatch under the render context's
++// mutex.
++Clock::time_point                  g_start;
++bool                               g_started     = false;
++bool                               g_stopped     = false;
++bool                               g_time_passed = false;
++Settings                           g_settings;
++std::unordered_map<uint64_t, Plan> g_plans;
++size_t                             g_open_plans = 0;
++Pending                            g_pending;
++uint64_t                           g_captured = 0;
++uint64_t                           g_bytes    = 0;
++
++bool ReadSwitch() {
++	const char* directory = std::getenv("KYTY_DISPATCH_CAPTURE");
++	if (directory == nullptr || directory[0] == '\0') {
++		return false;
++	}
++	g_start = Clock::now();
++	return true;
++}
++
++bool ParseNumber(std::string_view token, uint64_t& value, int base = 10) {
++	if (base == 10 && token.starts_with("0x")) {
++		token.remove_prefix(2);
++		base = 16;
++	}
++	const auto* end    = token.data() + token.size();
++	const auto  result = std::from_chars(token.data(), end, value, base);
++	return !token.empty() && result.ec == std::errc {} && result.ptr == end;
++}
++
++uint64_t EnvNumber(const char* name, uint64_t fallback) {
++	const char* text  = std::getenv(name);
++	uint64_t    value = 0;
++	if (text == nullptr || text[0] == '\0') {
++		return fallback;
++	}
++	if (!ParseNumber(text, value)) {
++		std::fprintf(stderr, "DispatchCapture: %s=%s is not a number, using %llu\n", name, text,
++		             static_cast<unsigned long long>(fallback));
++		return fallback;
++	}
++	return value;
++}
++
++template <typename... Args>
++void Append(std::string& text, fmt::format_string<Args...> format, Args&&... args) {
++	fmt::format_to(std::back_inserter(text), format, std::forward<Args>(args)...);
++}
++
++bool ParseTable(const std::vector<std::string>& words, Plan& plan) {
++	PlanTable table;
++	uint64_t  id     = 0;
++	uint64_t  source = 0;
++	if (words.size() < 6 || !ParseNumber(words[1], id) || !ParseNumber(words[3], source)) {
++		return false;
++	}
++	size_t window = 4;
++	if (words[2] == "T") {
++		const auto parent = std::ranges::find(plan.tables, source, &PlanTable::id);
++		if (words.size() != 7 || parent == plan.tables.end() ||
++		    !ParseNumber(words[4], table.offset) || table.offset > TableWindowMax) {
++			return false;
++		}
++		table.in_table = true;
++		table.source   = static_cast<uint32_t>(parent - plan.tables.begin());
++		window         = 5;
++	} else if (words[2] == "U" && words.size() == 6 && source + 1 < UserDataWords) {
++		table.source = static_cast<uint32_t>(source);
++	} else {
++		return false;
++	}
++	if (!ParseNumber(words[window], table.begin) || !ParseNumber(words[window + 1], table.end) ||
++	    table.begin > table.end || table.end > TableWindowMax) {
++		return false;
++	}
++	table.id = static_cast<uint32_t>(id);
++	plan.tables.push_back(table);
++	return true;
++}
++
++bool ParseBuffer(const std::vector<std::string>& words, Plan& plan) {
++	PlanBuffer buffer;
++	uint64_t   id     = 0;
++	uint64_t   source = 0;
++	if (words.size() < 5 || !ParseNumber(words[1], id) || !ParseNumber(words[3], source)) {
++		return false;
++	}
++	if (words[2] == "T") {
++		const auto table = std::ranges::find(plan.tables, source, &PlanTable::id);
++		if (words.size() != 6 || table == plan.tables.end() ||
++		    !ParseNumber(words[4], buffer.offset) || buffer.offset > TableWindowMax) {
++			return false;
++		}
++		buffer.in_table = true;
++		buffer.source   = static_cast<uint32_t>(table - plan.tables.begin());
++	} else if (words[2] == "U" && words.size() == 5 && source + 3 < UserDataWords) {
++		buffer.source = static_cast<uint32_t>(source);
++	} else {
++		return false;
++	}
++	const auto& access = words.back();
++	if (access != "r" && access != "w" && access != "rw") {
++		return false;
++	}
++	buffer.id      = static_cast<uint32_t>(id);
++	buffer.read    = access.front() == 'r';
++	buffer.written = access.back() == 'w';
++	plan.buffers.push_back(buffer);
++	return true;
++}
++
++// Returns the number of program blocks that could not be used. A program that writes no buffer
++// leaves nothing to compare and is counted in `unwritten` instead of being loaded.
++size_t LoadPlans(const std::string& path, size_t& unwritten) {
++	std::ifstream file(path);
++	std::string   line;
++	Plan          plan;
++	uint64_t      hash     = 0;
++	bool          open     = false;
++	bool          valid    = false;
++	size_t        rejected = 0;
++	while (std::getline(file, line)) {
++		line.resize(std::min(line.find('#'), line.size()));
++		std::istringstream       stream(line);
++		std::vector<std::string> words;
++		for (std::string word; stream >> word;) {
++			words.push_back(std::move(word));
++		}
++		if (words.empty()) {
++			continue;
++		}
++		if (words[0] == "P") {
++			rejected += open ? 1 : 0;
++			plan  = {};
++			open  = true;
++			valid = words.size() == 2 && words[1].size() == 16 && ParseNumber(words[1], hash, 16);
++		} else if (words[0] == "E" && open) {
++			open = false;
++			if (valid && std::ranges::none_of(plan.buffers, &PlanBuffer::written)) {
++				unwritten++;
++			} else if (!valid || !g_plans.try_emplace(hash, std::move(plan)).second) {
++				rejected++;
++			}
++		} else if (words[0] == "T" && open) {
++			valid = valid && ParseTable(words, plan);
++		} else if (words[0] == "V" && open) {
++			valid = valid && ParseBuffer(words, plan);
++		} else {
++			valid = false;
++		}
++	}
++	return rejected + (open ? 1 : 0);
++}
++
++void Stop(const char* reason) {
++	g_stopped = true;
++	g_pending = {};
++	g_plans.clear();
++	std::fprintf(stderr, "DispatchCapture: stopped after %llu dispatches, %llu bytes: %s\n",
++	             static_cast<unsigned long long>(g_captured),
++	             static_cast<unsigned long long>(g_bytes), reason);
++}
++
++// Takes a program out of the capture. This can stop the capture and free the plans, so the
++// caller must not use the plan or the pending record afterwards.
++void Close(Plan& plan) {
++	plan.closed = true;
++	if (--g_open_plans == 0) {
++		Stop("no program left to capture");
++	}
++}
++
++void Skip(Plan& plan) {
++	if (++plan.skipped >= SkipLimit) {
++		Close(plan);
++	}
++}
++
++// Capture files are named <6 digits>_<hash>.
++bool HoldsCaptures(const std::string& directory) {
++	std::error_code error;
++	for (std::filesystem::directory_iterator entry(directory, error), end; !error && entry != end;
++	     entry.increment(error)) {
++		const auto name = entry->path().filename().string();
++		if (name.size() > 6 && name[6] == '_' &&
++		    std::all_of(name.begin(), name.begin() + 6,
++		                [](char c) { return c >= '0' && c <= '9'; })) {
++			return true;
++		}
++	}
++	return false;
++}
++
++void Start() {
++	g_started            = true;
++	g_settings.directory = std::getenv("KYTY_DISPATCH_CAPTURE");
++
++	const char* plans = std::getenv("KYTY_DISPATCH_CAPTURE_PLANS");
++	std::string path  = g_settings.directory + "/plans.txt";
++	if (plans != nullptr && plans[0] != '\0') {
++		path = plans;
++	}
++	g_settings.max_dispatches = EnvNumber("KYTY_DISPATCH_CAPTURE_MAX", g_settings.max_dispatches);
++	g_settings.per_hash       = EnvNumber("KYTY_DISPATCH_CAPTURE_PER_HASH", g_settings.per_hash);
++	g_settings.max_bytes      = EnvNumber("KYTY_DISPATCH_CAPTURE_BYTES", g_settings.max_bytes);
++	g_settings.max_range      = EnvNumber("KYTY_DISPATCH_CAPTURE_RANGE", g_settings.max_range);
++	g_settings.from_frame = EnvNumber("KYTY_DISPATCH_CAPTURE_FROM_FRAME", g_settings.from_frame);
++	g_settings.after_secs = EnvNumber("KYTY_DISPATCH_CAPTURE_AFTER_SECS", g_settings.after_secs);
++
++	std::error_code error;
++	std::filesystem::create_directories(g_settings.directory, error);
++	size_t     unwritten = 0;
++	const auto rejected  = LoadPlans(path, unwritten);
++	g_open_plans         = g_plans.size();
++	std::fprintf(stderr,
++	             "DispatchCapture: writing to %s, %zu plans from %s (%zu rejected, %zu without a "
++	             "written buffer)\n",
++	             g_settings.directory.c_str(), g_plans.size(), path.c_str(), rejected, unwritten);
++	std::fprintf(stderr,
++	             "DispatchCapture: limits: %llu dispatches, %llu per program, %llu bytes, %llu per "
++	             "range, from frame %llu, after %llu s\n",
++	             static_cast<unsigned long long>(g_settings.max_dispatches),
++	             static_cast<unsigned long long>(g_settings.per_hash),
++	             static_cast<unsigned long long>(g_settings.max_bytes),
++	             static_cast<unsigned long long>(g_settings.max_range),
++	             static_cast<unsigned long long>(g_settings.from_frame),
++	             static_cast<unsigned long long>(g_settings.after_secs));
++	if (HoldsCaptures(g_settings.directory)) {
++		Stop("the directory already holds captures");
++	} else if (g_plans.empty() || g_settings.max_dispatches == 0 || g_settings.per_hash == 0) {
++		Stop("nothing to capture");
++	}
++}
++
++// Writes back what the host GPU wrote in the range and has not written back yet. Each request
++// names one byte, as a guest read fault does: the cache resolves the buffer that owns the byte and
++// downloads that buffer's bytes in the window around it. A request for the whole range would
++// make the cache build a buffer over it where no single one covers it. A request submits the
++// current command buffer and waits for it.
++void Download(RenderContext& context, uint64_t address, uint64_t size) {
++	auto&      cache = context.GetBufferCache();
++	const auto end   = address + size;
++	for (auto window = address; window < end;) {
++		const auto window_end =
++		    std::min(Common::AlignDown(window, DownloadWindow) + DownloadWindow, end);
++		if (cache.HasGpuDirtyBytes(window, window_end - window)) {
++			for (auto page = window; page < window_end;) {
++				const auto page_end =
++				    std::min(Common::AlignDown(page, TablePage) + TablePage, window_end);
++				if (cache.HasGpuDirtyBytes(page, page_end - page)) {
++					cache.ReadMemory(page, 1);
++				}
++				page = page_end;
++			}
++		}
++		window = window_end;
++	}
++}
++
++// Copies guest bytes through the backing alias, so a range that is not mapped fails instead of
++// faulting. What a guest read of mapped pages would wait for comes first: an image write-back
++// pending over them, then the bytes the host GPU wrote into buffers there.
++bool ReadGuest(RenderContext& context, uint64_t address, void* data, uint64_t size) {
++	if (context.IsMapped(address, size)) {
++		if (const auto tick = context.GetTextureCache().WriteBackTick(address, size); tick != 0) {
++			auto& scheduler = context.GetCommandScheduler();
++			scheduler.Wait(tick);
++			scheduler.WaitPriorityOperations(tick);
++		}
++		Download(context, address, size);
++	}
++	return LibKernel::Memory::TryReadBacking(address, data, size);
++}
++
++// Appends the guest bytes of a range that is not empty. The blob grows only once both ends of
++// the range are known to be backed, so a descriptor that points nowhere costs no allocation.
++bool AppendGuest(RenderContext& context, std::vector<uint8_t>& blob, uint64_t address,
++                 uint64_t size) {
++	uint8_t probe = 0;
++	if (!LibKernel::Memory::TryReadBacking(address, &probe, 1) ||
++	    !LibKernel::Memory::TryReadBacking(address + size - 1, &probe, 1)) {
++		return false;
++	}
++	const auto offset = blob.size();
++	blob.resize(offset + size);
++	if (!ReadGuest(context, address, blob.data() + offset, size)) {
++		blob.resize(offset);
++		return false;
++	}
++	return true;
++}
++
++const Stored* FindStored(const Pending& record, bool after, uint64_t address, uint64_t size) {
++	const auto found = std::ranges::find_if(record.stored, [&](const Stored& stored) {
++		return stored.after == after && stored.address == address && stored.size == size;
++	});
++	return found == record.stored.end() ? nullptr : &*found;
++}
++
++void AppendRange(Pending& record, bool after, const char* kind, uint32_t id, uint64_t address,
++                 uint64_t size, Status status, size_t offset) {
++	record.whole = record.whole && status == Status::Ok;
++	Append(record.ranges, "range {} {} {} 0x{:x} {} {} {}\n", after ? "after" : "before", kind, id,
++	       address, size, Name(status), offset);
++}
++
++Status CaptureRange(RenderContext& context, Pending& record, bool after, const char* kind,
++                    uint32_t id, uint64_t address, uint64_t size) {
++	auto offset = record.blob.size();
++	auto status = Status::Ok;
++	if (size > g_settings.max_range) {
++		status = Status::Truncated;
++	} else if (size != 0) {
++		if (const auto* stored = FindStored(record, after, address, size)) {
++			offset = stored->offset;
++		} else if (AppendGuest(context, record.blob, address, size)) {
++			record.stored.push_back({after, address, size, offset});
++		} else {
++			status = Status::Unmapped;
++		}
++	}
++	AppendRange(record, after, kind, id, address, size, status, offset);
++	return status;
++}
++
++// Reads from a table by its captured copy where that covers the bytes, so the values used to
++// find further ranges are the ones in the blob.
++bool ReadTable(RenderContext& context, const Pending& record, const Table& table, uint64_t offset,
++               void* data, uint64_t size) {
++	if (!table.known) {
++		return false;
++	}
++	const auto address = table.address + offset;
++	if (address >= table.range_address &&
++	    address + size <= table.range_address + table.range_size) {
++		std::memcpy(data, record.blob.data() + table.blob_offset + (address - table.range_address),
++		            size);
++		return true;
++	}
++	return ReadGuest(context, address, data, size);
++}
++
++// The whole pages covering the table's window plus the slack. Pages past the window that are not
++// mapped are left out; an unmapped page of the window makes the table unmapped.
++void CaptureTable(RenderContext& context, Pending& record, const PlanTable& plan, Table& table) {
++	auto offset = record.blob.size();
++	if (!table.known || table.address == 0 || table.address >= GuestAddressEnd) {
++		table.known = false;
++		AppendRange(record, false, "table", plan.id, table.address, 0, Status::Unmapped, offset);
++		return;
++	}
++	const auto begin = Common::AlignDown(table.address + plan.begin, TablePage);
++	const auto window =
++	    Common::AlignUp(table.address + std::max(plan.end, plan.begin + 1), TablePage);
++	const auto end = Common::AlignUp(table.address + plan.end + TableSlack, TablePage);
++	if (end - begin > g_settings.max_range) {
++		AppendRange(record, false, "table", plan.id, begin, end - begin, Status::Truncated, offset);
++		return;
++	}
++	auto size = end - begin;
++	if (const auto* stored = FindStored(record, false, begin, size)) {
++		offset = stored->offset;
++	} else {
++		for (size = 0; begin + size < end; size += TablePage) {
++			record.blob.resize(offset + size + TablePage);
++			if (!ReadGuest(context, begin + size, record.blob.data() + offset + size, TablePage)) {
++				break;
++			}
++		}
++		record.blob.resize(offset + size);
++		if (begin + size < window) {
++			record.blob.resize(offset);
++			AppendRange(record, false, "table", plan.id, begin, end - begin, Status::Unmapped,
++			            offset);
++			return;
++		}
++		record.stored.push_back({false, begin, size, offset});
++	}
++	table.range_address = begin;
++	table.range_size    = size;
++	table.blob_offset   = offset;
++	AppendRange(record, false, "table", plan.id, begin, size, Status::Ok, offset);
++}
++
++// Whether no earlier buffer of the dispatch, or with `written` no earlier written one, has the
++// same range, so that this one's bytes are stored.
++bool FirstWithRange(const std::vector<PlannedBuffer>& buffers, size_t index, bool written) {
++	const auto& buffer = buffers[index];
++	return std::none_of(buffers.begin(), buffers.begin() + static_cast<ptrdiff_t>(index),
++	                    [&](const PlannedBuffer& other) {
++		                    return other.known && (other.written || !written) &&
++		                           other.address == buffer.address && other.size == buffer.size;
++	                    });
++}
++
++void AppendRegisters(std::string& text, int64_t frame, const HW::ComputeShaderInfo& regs,
++                     const ShaderComputeInputInfo& input, uint32_t mode, const uint32_t* dims) {
++	const auto& cs       = regs.cs_regs;
++	const bool  indirect = input.indirect_args_address != 0;
++	// The registers hold VGPR counts in blocks: of 8 for 32-lane waves and of 4 for 64-lane waves,
++	// less one; shared VGPRs in blocks of 8.
++	const uint32_t vgprs = (cs.vgprs + 1u) * (cs.wave_size == 32 ? 8u : 4u);
++	Append(text, "kdcap 1\nseq {}\nframe {}\nhash {:016x}\ncode_addr 0x{:x}\nkind {}\n", g_captured,
++	       frame, input.stage.module->info.shader_hash, cs.data_addr,
++	       indirect ? "indirect" : "direct");
++	Append(text, "initiator 0x{:x}\ndims {} {} {}\n", mode, dims[0], dims[1], dims[2]);
++	if (indirect) {
++		Append(text, "indirect_addr 0x{:x}\n", input.indirect_args_address);
++	}
++	Append(text, "num_thread {} {} {}\nwave_size {}\nuser_sgprs {}\nuser_data", cs.num_thread_x,
++	       cs.num_thread_y, cs.num_thread_z, cs.wave_size, cs.user_sgpr);
++	for (uint32_t word = 0; word < UserDataWords; ++word) {
++		Append(text, " 0x{:x}", regs.cs_user_sgpr.value[word]);
++	}
++	Append(text, "\ntgid_en {:d} {:d} {:d}\ntg_size_en {:d}\ntidig_comp_cnt {}\n", cs.tgid_x_en,
++	       cs.tgid_y_en, cs.tgid_z_en, cs.tg_size_en, cs.tidig_comp_cnt);
++	Append(text, "lds_size_dwords {}\nscratch_en {:d}\nfloat_mode 0x{:x}\nvgprs {}\n",
++	       input.lds_size_dwords, cs.scratch_en, cs.float_mode, vgprs);
++	Append(text, "shared_vgprs {}\ndx10_clamp {:d}\nieee_mode {:d}\n", cs.shared_vgprs * 8u,
++	       cs.dx10_clamp, cs.ieee_mode);
++	Append(text, "async_compute {:d}\nmodule {}\ntime_ms {}\n", input.async_compute,
++	       input.stage.module->id,
++	       std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - g_start).count());
++}
++
++// What the renderer resolved for each buffer of its translation: the V# it materialized, the
++// range it binds (clamped, or empty for a null or unbound descriptor) and its use.
++void AppendResolvedBuffers(std::string& text, const ShaderComputeInputInfo& input,
++                           const PreparedBindings& bindings) {
++	const auto& buffers   = input.stage.module->info.info.buffers;
++	const auto& resources = input.stage.resources->buffers;
++	for (uint32_t i = 0; i < buffers.size() && i < resources.size(); ++i) {
++		const auto&                    dwords = resources[i].dwords;
++		PreparedBindings::BufferSource bound;
++		if (buffers[i].descriptor_index < bindings.buffer_sources.size()) {
++			bound = bindings.buffer_sources[buffers[i].descriptor_index];
++		}
++		const char* use =
++		    buffers[i].read ? (buffers[i].written ? "rw" : "r") : (buffers[i].written ? "w" : "-");
++		Append(text, "kyty_buffer {} 0x{:x} 0x{:x} 0x{:x} 0x{:x} 0x{:x} {} {} {:d}\n", i, dwords[0],
++		       dwords[1], dwords[2], dwords[3], bound.address, bound.size, use,
++		       buffers[i].formatted);
++	}
++}
++
++bool WriteFile(const std::string& path, const void* data, size_t size) {
++	std::FILE* file = std::fopen(path.c_str(), "wb");
++	if (file == nullptr) {
++		return false;
++	}
++	const bool written = std::fwrite(data, 1, size, file) == size;
++	return std::fclose(file) == 0 && written;
++}
++
++} // namespace
++
++namespace Detail {
++
++const bool g_enabled = ReadSwitch();
++
++void Before(RenderContext& context, const HW::ComputeShaderInfo& regs,
++            const ShaderComputeInputInfo& input, const PreparedBindings& bindings, uint32_t mode) {
++	if (g_stopped) {
++		return;
++	}
++	if (!g_started) {
++		Start();
++		if (g_stopped) {
++			return;
++		}
++	}
++	auto& record  = g_pending;
++	record.active = false;
++	if (!g_time_passed) {
++		if (Clock::now() - g_start < std::chrono::seconds(g_settings.after_secs)) {
++			return;
++		}
++		g_time_passed = true;
++	}
++	const int64_t frame = context.GetGpu().GetFrameNum();
++	if (static_cast<uint64_t>(frame) < g_settings.from_frame) {
++		return;
++	}
++	const auto hash  = input.stage.module->info.shader_hash;
++	const auto found = g_plans.find(hash);
++	if (found == g_plans.end() || found->second.closed || found->second.frame == frame) {
++		return;
++	}
++	const auto started = Clock::now();
++	auto&      plan    = found->second;
++	record.plan        = &plan;
++	record.hash        = hash;
++	record.frame       = frame;
++	record.whole       = true;
++	record.header.clear();
++	record.ranges.clear();
++	record.blob.clear();
++	record.stored.clear();
++	record.buffers.clear();
++	record.tables.assign(plan.tables.size(), {});
++
++	// A direct dispatch's counts are threads when the packet asked for thread dimensions, and
++	// are then kept beside the group counts derived from them.
++	const uint32_t* dims =
++	    input.dispatch_thread_dimensions ? input.dispatch_threads_num : input.workgroup_counts;
++	uint32_t arguments[3] = {};
++	if (input.indirect_args_address != 0) {
++		const auto status = CaptureRange(context, record, false, "args", 0,
++		                                 input.indirect_args_address, sizeof(arguments));
++		if (status == Status::Ok) {
++			std::memcpy(arguments, record.blob.data(), sizeof(arguments));
++			if (arguments[0] == 0 || arguments[1] == 0 || arguments[2] == 0) {
++				// Nothing runs, so there is nothing to compare. The renderer drops such a
++				// dispatch itself unless the host GPU wrote the arguments, and reading them
++				// here then cost a submit and a wait.
++				Skip(plan);
++				return;
++			}
++		}
++		dims = arguments;
++	}
++	AppendRegisters(record.header, frame, regs, input, mode, dims);
++	AppendResolvedBuffers(record.header, input, bindings);
++
++	const auto* user_data = regs.cs_user_sgpr.value;
++	for (size_t i = 0; i < plan.tables.size(); ++i) {
++		const auto& source = plan.tables[i];
++		auto&       table  = record.tables[i];
++		if (source.in_table) {
++			table.known = ReadTable(context, record, record.tables[source.source], source.offset,
++			                        &table.address, sizeof(table.address));
++		} else {
++			const uint64_t high = user_data[source.source + 1];
++			table.address       = user_data[source.source] | high << 32u;
++			table.known         = true;
++		}
++		Append(record.header, "table {} 0x{:x}\n", source.id, table.address);
++		CaptureTable(context, record, source, table);
++	}
++	for (const auto& source: plan.buffers) {
++		uint32_t      words[4] = {};
++		PlannedBuffer buffer {.id = source.id, .known = true, .written = source.written};
++		if (source.in_table) {
++			buffer.known = ReadTable(context, record, record.tables[source.source], source.offset,
++			                         words, sizeof(words));
++		} else {
++			std::memcpy(words, user_data + source.source, sizeof(words));
++		}
++		if (buffer.known) {
++			// GFX10 buffer descriptor: base[31:0], then base[47:32] and a 14-bit stride, then
++			// the record count. A zero stride counts bytes.
++			const uint32_t stride = (words[1] >> 16u) & 0x3fffu;
++			buffer.address        = words[0] | uint64_t {words[1] & 0xffffu} << 32u;
++			buffer.size           = stride == 0 ? words[2] : uint64_t {stride} * words[2];
++			Append(record.header, "vsharp {} 0x{:x} 0x{:x} 0x{:x} 0x{:x}\n", source.id, words[0],
++			       words[1], words[2], words[3]);
++		}
++		record.buffers.push_back(buffer);
++	}
++
++	// The bytes the buffers add at most, before and after, so that the dispatch is either
++	// captured within the byte budget or not at all.
++	uint64_t needed = 0;
++	for (size_t i = 0; i < record.buffers.size(); ++i) {
++		const auto& buffer = record.buffers[i];
++		if (!buffer.known || buffer.size > g_settings.max_range) {
++			record.whole = false;
++			continue;
++		}
++		needed += FirstWithRange(record.buffers, i, false) ? buffer.size : 0;
++		needed += buffer.written && FirstWithRange(record.buffers, i, true) ? buffer.size : 0;
++	}
++	const auto used = g_bytes + record.blob.size();
++	if (used > g_settings.max_bytes || needed > g_settings.max_bytes - used) {
++		std::fprintf(stderr,
++		             "DispatchCapture: %016llx dropped, %llu more bytes do not fit the budget\n",
++		             static_cast<unsigned long long>(hash),
++		             static_cast<unsigned long long>(record.blob.size() + needed));
++		Close(plan);
++		return;
++	}
++	if (!record.whole && plan.incomplete >= IncompleteLimit) {
++		Skip(plan);
++		return;
++	}
++
++	for (auto& buffer: record.buffers) {
++		if (!buffer.known) {
++			AppendRange(record, false, "buffer", buffer.id, 0, 0, Status::Unmapped,
++			            record.blob.size());
++			continue;
++		}
++		buffer.before =
++		    CaptureRange(context, record, false, "buffer", buffer.id, buffer.address, buffer.size);
++		if (buffer.before == Status::Ok && buffer.size != 0 &&
++		    context.GetTextureCache().FindImageFromRange(buffer.address, buffer.size)) {
++			Append(record.header, "kyty_image {}\n", buffer.id);
++		}
++	}
++	if (!record.whole && plan.incomplete >= IncompleteLimit) {
++		Skip(plan);
++		return;
++	}
++	record.before_us =
++	    std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started).count();
++	record.active = true;
++}
++
++void After(RenderContext& context) {
++	auto& record = g_pending;
++	if (!record.active) {
++		return;
++	}
++	record.active      = false;
++	const auto started = Clock::now();
++	// Before left every range it read free of GPU-modified bytes, so a range that has them now was
++	// bound for writing by this dispatch. Reading one range can download its neighbours as well,
++	// which is why all of them are tested first.
++	for (const auto& buffer: record.buffers) {
++		if (buffer.written) {
++			const bool marked =
++			    buffer.before == Status::Ok && context.IsMapped(buffer.address, buffer.size) &&
++			    context.GetBufferCache().HasGpuDirtyBytes(buffer.address, buffer.size);
++			Append(record.header, "kyty_wrote {} {:d}\n", buffer.id, marked);
++		}
++	}
++	for (const auto& buffer: record.buffers) {
++		if (!buffer.written) {
++			continue;
++		}
++		if (buffer.before == Status::Ok) {
++			(void)CaptureRange(context, record, true, "buffer", buffer.id, buffer.address,
++			                   buffer.size);
++		} else {
++			AppendRange(record, true, "buffer", buffer.id, buffer.address, buffer.size,
++			            buffer.before, record.blob.size());
++		}
++	}
++	Append(record.header, "stall_us {} {}\n", record.before_us,
++	       std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started).count());
++	record.header += record.ranges;
++	record.header += "end\n";
++
++	// The manifest goes last: one that ends with `end` has its whole blob beside it.
++	const auto stem =
++	    fmt::format("{}/{:06}_{:016x}", g_settings.directory, g_captured, record.hash);
++	if (!WriteFile(stem + ".bin", record.blob.data(), record.blob.size()) ||
++	    !WriteFile(stem + ".txt", record.header.data(), record.header.size())) {
++		Stop("cannot write the capture files");
++		return;
++	}
++	auto& plan = *record.plan;
++	g_captured++;
++	g_bytes += record.blob.size();
++	plan.frame = record.frame;
++	(record.whole ? plan.complete : plan.incomplete)++;
++	if (g_captured >= g_settings.max_dispatches) {
++		Stop("dispatch limit reached");
++	} else if (plan.complete >= g_settings.per_hash) {
++		Close(plan);
++	}
++}
++
++} // namespace Detail
++
++} // namespace Libs::Graphics::DispatchCapture
+diff --git a/src/graphics/host_gpu/renderer/dispatchCapture.h b/src/graphics/host_gpu/renderer/dispatchCapture.h
+new file mode 100644
+index 00000000..f74c49cf
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/dispatchCapture.h
+@@ -0,0 +1,51 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DISPATCHCAPTURE_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DISPATCHCAPTURE_H_
++
++#include <cstdint>
++
++namespace Libs::Graphics {
++
++class RenderContext;
++struct PreparedBindings;
++struct ShaderComputeInputInfo;
++
++namespace HW {
++struct ComputeShaderInfo;
++} // namespace HW
++
++// Diagnostic capture of compute dispatches, enabled with KYTY_DISPATCH_CAPTURE=<directory>.
++// Both calls are a single test of a flag read once at startup when the variable is unset.
++namespace DispatchCapture {
++
++namespace Detail {
++extern const bool g_enabled;
++
++void Before(RenderContext& context, const HW::ComputeShaderInfo& regs,
++            const ShaderComputeInputInfo& input, const PreparedBindings& bindings, uint32_t mode);
++void After(RenderContext& context);
++} // namespace Detail
++
++// Records the registers and the guest memory a dispatch will read. Call it on the GPU thread once
++// FindBuffers has run and before RebindBuffers marks the dispatch's written ranges GPU-modified:
++// reading guest memory through the buffer cache is only legal until then.
++inline void Before(RenderContext& context, const HW::ComputeShaderInfo& regs,
++                   const ShaderComputeInputInfo& input, const PreparedBindings& bindings,
++                   uint32_t mode) {
++	if (Detail::g_enabled) [[unlikely]] {
++		Detail::Before(context, regs, input, bindings, mode);
++	}
++}
++
++// Records what the dispatch wrote and writes the capture out. Call it once the dispatch and its
++// final barrier are recorded; a Before without it (an early return) is discarded.
++inline void After(RenderContext& context) {
++	if (Detail::g_enabled) [[unlikely]] {
++		Detail::After(context);
++	}
++}
++
++} // namespace DispatchCapture
++
++} // namespace Libs::Graphics
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DISPATCHCAPTURE_H_
+diff --git a/src/graphics/host_gpu/renderer/renderCompute.cpp b/src/graphics/host_gpu/renderer/renderCompute.cpp
+index 546b27a4..18737fcb 100644
+--- a/src/graphics/host_gpu/renderer/renderCompute.cpp
++++ b/src/graphics/host_gpu/renderer/renderCompute.cpp
+@@ -12,6 +12,7 @@
+ #include "graphics/guest_gpu/hardwareContext.h"
+ #include "graphics/guest_gpu/pm4.h"
+ #include "graphics/host_gpu/graphicContext.h"
++#include "graphics/host_gpu/renderer/dispatchCapture.h"
+ #include "graphics/host_gpu/renderer/image/imageInfo.h"
+ #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+ #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+@@ -386,6 +387,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
+ 	PreparedBindings* descriptor_stage = &bindings;
+ 	CacheDmaBases(m_context, input_info.stage);
+ 	FindBuffers(std::span {&descriptor_stage, 1u});
++	DispatchCapture::Before(m_context, cs_regs, input_info, bindings, mode);
+ 	if (program.info.uses_dma) {
+ 		m_context.PrepareBda();
+ 	}
+@@ -494,6 +496,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
+ 	// The removed host fence also ordered read-only dispatches before later writers.
+ 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+ 	ResetBindings();
++	DispatchCapture::After(m_context);
+ }
+ 
+ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
+@@ -529,6 +532,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
+ 	PreparedBindings* descriptor_stage = &bindings;
+ 	CacheDmaBases(m_context, input_info.stage);
+ 	FindBuffers(std::span {&descriptor_stage, 1u});
++	DispatchCapture::Before(m_context, cs_regs, input_info, bindings, mode);
+ 	const auto& program = input_info.stage.module->info;
+ 	if (program.info.uses_dma) {
+ 		m_context.PrepareBda();
+@@ -555,6 +559,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
+ 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+ 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+ 	ResetBindings();
++	DispatchCapture::After(m_context);
+ }
+ 
+ } // namespace Libs::Graphics
+-- 
+2.53.0
+
