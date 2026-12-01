@@ -91,6 +91,8 @@ pub struct Capture {
     pub ieee_mode: Option<bool>,
     /// The four V# dwords per buffer id, when the capture has them.
     pub vsharp: BTreeMap<u32, [u32; 4]>,
+    /// The guest address of each table of the plan, when the capture has them.
+    pub tables: BTreeMap<u32, u64>,
     /// Buffers the emulator backs with a GPU image: its guest memory copy is not what its run
     /// read or wrote, so its bytes cannot be compared.
     pub image_backed: Vec<u32>,
@@ -99,8 +101,6 @@ pub struct Capture {
     pub tsharp: BTreeMap<u32, [u32; 8]>,
     pub ssharp: BTreeMap<u32, [u32; 4]>,
     pub images: Vec<Image>,
-    /// Table addresses as the hook resolved them, per table id.
-    pub tables: BTreeMap<u32, u64>,
     /// `note` lines: what the hook could not capture.
     pub notes: Vec<String>,
     /// Per written buffer id: whether the emulator's renderer had marked it written by the GPU
@@ -121,6 +121,13 @@ fn num(s: &str) -> Result<u64, String> {
 
 impl Capture {
     pub fn load(dir: &str, stem: &str) -> Result<Capture, String> {
+        let mut c = Capture::manifest(dir, stem)?;
+        c.blob = std::fs::read(format!("{dir}/{stem}.bin")).unwrap_or_default();
+        Ok(c)
+    }
+
+    /// The manifest alone; the blob stays on disk.
+    pub fn manifest(dir: &str, stem: &str) -> Result<Capture, String> {
         let text = std::fs::read_to_string(format!("{dir}/{stem}.txt")).map_err(|e| e.to_string())?;
         let mut c = Capture { stem: stem.to_string(), ..Default::default() };
         for line in text.lines() {
@@ -221,7 +228,6 @@ impl Capture {
                 _ => {} // extra keys are informational
             }
         }
-        c.blob = std::fs::read(format!("{dir}/{stem}.bin")).unwrap_or_default();
         Ok(c)
     }
 

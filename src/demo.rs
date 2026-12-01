@@ -14,31 +14,31 @@ use std::ffi::{CString, c_char, c_int, c_void};
 use std::time::{Duration, Instant};
 
 #[repr(C)]
-struct SdlSurface {
-    flags: u32,
-    format: *const u32,
-    w: c_int,
-    h: c_int,
-    pitch: c_int,
-    pixels: *mut c_void,
+pub(crate) struct SdlSurface {
+    pub(crate) flags: u32,
+    pub(crate) format: *const u32,
+    pub(crate) w: c_int,
+    pub(crate) h: c_int,
+    pub(crate) pitch: c_int,
+    pub(crate) pixels: *mut c_void,
 }
 
 #[link(name = "SDL2-2.0")]
 unsafe extern "C" {
-    fn SDL_Init(flags: u32) -> c_int;
-    fn SDL_Quit();
-    fn SDL_CreateWindow(title: *const c_char, x: c_int, y: c_int, w: c_int, h: c_int, flags: u32) -> *mut c_void;
-    fn SDL_DestroyWindow(w: *mut c_void);
-    fn SDL_GetWindowSurface(w: *mut c_void) -> *mut SdlSurface;
-    fn SDL_UpdateWindowSurface(w: *mut c_void) -> c_int;
-    fn SDL_PollEvent(e: *mut [u8; 64]) -> c_int;
-    fn SDL_GetError() -> *const c_char;
+    pub(crate) fn SDL_Init(flags: u32) -> c_int;
+    pub(crate) fn SDL_Quit();
+    pub(crate) fn SDL_CreateWindow(title: *const c_char, x: c_int, y: c_int, w: c_int, h: c_int, flags: u32) -> *mut c_void;
+    pub(crate) fn SDL_DestroyWindow(w: *mut c_void);
+    pub(crate) fn SDL_GetWindowSurface(w: *mut c_void) -> *mut SdlSurface;
+    pub(crate) fn SDL_UpdateWindowSurface(w: *mut c_void) -> c_int;
+    pub(crate) fn SDL_PollEvent(e: *mut [u8; 64]) -> c_int;
+    pub(crate) fn SDL_GetError() -> *const c_char;
 }
 
 const W: usize = 640;
 const H: usize = 480;
 const FMT_8888_UINT: u32 = 60;
-const CENTERED: c_int = 0x2FFF0000;
+pub(crate) const CENTERED: c_int = 0x2FFF0000;
 
 struct Program<'d> {
     ib: Buffer<'d>,

@@ -7,6 +7,7 @@ mod probe16;
 mod replay;
 mod scenarios;
 mod sdwa_hw;
+mod skinview;
 mod tex_probe;
 mod vflat_probe;
 mod vkref;
@@ -282,7 +283,7 @@ fn main() {
     unsafe { std::env::set_var("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/radeon_icd.json") };
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("info");
-    let allow = cmd.starts_with("isa-") || matches!(cmd, "extract" | "spirv" | "image-synth") || args.iter().any(|a| a == "--while-playing");
+    let allow = cmd.starts_with("isa-") || matches!(cmd, "extract" | "spirv" | "image-synth" | "skin-view") || args.iter().any(|a| a == "--while-playing");
     if cmd != "info" && game_running() && !allow {
         eprintln!("kyty_emulator is running; not touching the GPU (pass --while-playing to override)");
         std::process::exit(2);
@@ -322,6 +323,7 @@ fn main() {
         "m2-particle" => scenarios::particle(false),
         "m2-particle-rl1" => scenarios::particle(true),
         "spirv" => cmd_spirv(args.get(2).map(String::as_str).unwrap_or("444dcb1ad39517da")),
+        "skin-view" => skinview::cmd(&args),
         "demo" => demo::run(args.get(2).and_then(|a| a.parse().ok()).unwrap_or(600)),
         "isa-split" => isa::check::split(),
         "isa-harvest" => isa::check::harvest(),
