@@ -293,6 +293,7 @@ fn main() {
             let dir = args.get(2).filter(|a| !a.starts_with("--")).cloned().unwrap_or_else(|| "out/capture/run1".into());
             let only: Vec<String> = args.iter().skip(3).filter(|a| !a.starts_with("--")).cloned().collect();
             let o = replay::Options {
+                exact: args.iter().any(|a| a == "--exact"),
                 ieee: args.iter().any(|a| a == "--ieee"),
                 dx10_clamp: !args.iter().any(|a| a == "--no-dx10-clamp"),
                 timeout: TIMEOUT,

@@ -62,6 +62,9 @@ pub struct Capture {
     /// Buffers the emulator backs with a GPU image: its guest memory copy is not what its run
     /// read or wrote, so its bytes cannot be compared.
     pub image_backed: Vec<u32>,
+    /// Per written buffer id: whether the emulator's renderer had marked it written by the GPU
+    /// when its result was read (false: the "after" bytes are not this dispatch's output).
+    pub kyty_wrote: BTreeMap<u32, bool>,
     pub ranges: Vec<Range>,
     pub blob: Vec<u8>,
     pub complete: bool,
@@ -123,6 +126,9 @@ impl Capture {
                     c.vsharp.insert(n(0)? as u32, [n(1)? as u32, n(2)? as u32, n(3)? as u32, n(4)? as u32]);
                 }
                 "kyty_image" => c.image_backed.push(n(0)? as u32),
+                "kyty_wrote" => {
+                    c.kyty_wrote.insert(n(0)? as u32, n(1)? != 0);
+                }
                 "end" => c.complete = true,
                 _ => {} // extra keys are informational
             }
@@ -202,6 +208,8 @@ fn pages(c: &Capture) -> Result<BTreeMap<u64, Vec<u8>>, String> {
 }
 
 pub struct Options {
+    /// Fail (non-zero exit) unless every replayed dispatch is bit-identical.
+    pub exact: bool,
     pub ieee: bool,
     pub dx10_clamp: bool,
     pub timeout: Duration,
@@ -405,6 +413,8 @@ pub fn cmd(dev: &Device, dir: &str, only: &[String], o: &Options) -> Result<(), 
     let mut tally: BTreeMap<&str, usize> = BTreeMap::new();
     let mut by_hash: BTreeMap<String, (usize, usize)> = BTreeMap::new(); // (replayed, exact)
     let mut tsv = String::from("stem\thash\tstatus\twritten_dwords\tdiffering_dwords\tunchanged_by_kyty\ttime_us\n");
+    // One line per written output, with where its reference bytes come from.
+    let mut outputs = String::from("stem\thash\tbuffer\taddress\tbytes\treference\temulator_marked_written\tdwords_changed_by_emulator\tdiffering_dwords\tverdict\n");
     for stem in stems.iter().filter(|s| only.is_empty() || only.contains(s)) {
         let c = match Capture::load(dir, stem) {
             Ok(c) => c,
@@ -428,9 +438,20 @@ pub fn cmd(dev: &Device, dir: &str, only: &[String], o: &Options) -> Result<(), 
                 let (mut nans, mut half_ok) = (0, true);
                 let by_atomic = allocates_by_atomic(&c.hash);
                 let mut blob = Vec::new();
+                let mut comparable = 0;
                 for (r, native) in &out.native {
                     let kyty = c.bytes(r)?;
+                    blob.extend_from_slice(native);
+                    let wrote = c.kyty_wrote.get(&r.id).map(|w| if *w { "1" } else { "0" }).unwrap_or("-");
+                    // An output the emulator keeps in a GPU image has no usable reference: its
+                    // captured bytes are stale guest memory, equal or not.
+                    if c.image_backed.contains(&r.id) {
+                        outputs += &format!("{stem}\t{}\t{}\t{:#x}\t{}\timage\t{wrote}\t-\t-\tnot comparable\n", c.hash, r.id, r.addr, r.size);
+                        continue;
+                    }
+                    comparable += 1;
                     let (mut n, t, mut w) = diff(native, kyty);
+                    let raw_n = n;
                     if n != 0 && by_atomic && r.kind == "buffer" {
                         // V# word 1 bits 29:16 is the stride; a raw buffer has byte records.
                         let stride = c.vsharp.get(&r.id).map(|v| ((v[1] >> 16) & 0x3FFF).max(1) as usize);
@@ -447,23 +468,26 @@ pub fn cmd(dev: &Device, dir: &str, only: &[String], o: &Options) -> Result<(), 
                     total += t;
                     worst = worst.max(w);
                     // How much the emulator's own run changed, so "identical" is not vacuous.
+                    let mut changed = 0;
                     if let Some(b) = c.ranges.iter().find(|b| !b.after && b.kind == r.kind && b.id == r.id && b.size == r.size) {
-                        kyty_changed += diff(c.bytes(b)?, kyty).0;
+                        changed = diff(c.bytes(b)?, kyty).0;
+                        kyty_changed += changed;
                     }
-                    blob.extend_from_slice(native);
+                    let per = if raw_n == 0 { "identical" } else if n == 0 { "reordered" } else { "differs" };
+                    outputs += &format!("{stem}\t{}\t{}\t{:#x}\t{}\tguest\t{wrote}\t{changed}\t{raw_n}\t{per}\n", c.hash, r.id, r.addr, r.size);
                 }
                 let _ = std::fs::write(format!("out/replay/{stem}.native.bin"), &blob);
                 let e = by_hash.entry(c.hash.clone()).or_default();
                 e.0 += 1;
                 // Why a dispatch may differ without either side being wrong, most specific first.
-                let (status, verdict) = if bad == 0 && moved == 0 {
+                let (status, verdict) = if comparable == 0 {
+                    ("image-backed", "not comparable: the emulator keeps every written buffer of this dispatch in a GPU image, so its captured bytes are not its result".to_string())
+                } else if bad == 0 && moved == 0 {
                     exact += 1;
                     e.1 += 1;
                     ("identical", "identical".to_string())
                 } else if bad == 0 {
                     ("reordered", format!("same records in another order ({moved} records placed differently; slots come from an atomic counter)"))
-                } else if out.native.iter().any(|(r, _)| c.image_backed.contains(&r.id)) {
-                    ("image-backed", format!("{bad} of {total} dwords differ, but the emulator keeps this buffer in a GPU image and its captured bytes are not its result"))
                 } else if nans == bad {
                     ("nan", format!("{bad} of {total} dwords hold a different NaN bit pattern, nothing else differs"))
                 } else if (half_ok && half_float_work(&c)) || half_float_fma(&c) {
@@ -491,6 +515,7 @@ pub fn cmd(dev: &Device, dir: &str, only: &[String], o: &Options) -> Result<(), 
         }
     }
     let _ = std::fs::write("out/replay/summary.tsv", tsv);
+    let _ = std::fs::write("out/replay/outputs.tsv", outputs);
     let t = |k: &str| tally.get(k).copied().unwrap_or(0);
     println!("\n{ran} dispatches replayed natively; {skipped} skipped, {failed} failed");
     println!("  {exact:4} identical to the emulator's result");
@@ -498,10 +523,18 @@ pub fn cmd(dev: &Device, dir: &str, only: &[String], o: &Options) -> Result<(), 
     println!("  {:4} dependent on thread order in another way (two native runs differ too)", t("order"));
     println!("  {:4} differing in half-float rounding (the emulator rounds differently from this hardware)", t("half-float"));
     println!("  {:4} differing only in NaN bit patterns", t("nan"));
-    println!("  {:4} not comparable: the emulator keeps the buffer in a GPU image", t("image-backed"));
+    println!("  {:4} not comparable: the emulator keeps every written buffer in a GPU image", t("image-backed"));
     println!("  {:4} different with atomic counters in play (thread order likely, not confirmed)", t("atomic"));
     println!("  {:4} different for a reason not recognised", t("differs"));
     println!("{} programs replayed, {} of them identical in every replayed dispatch", by_hash.len(), by_hash.values().filter(|(r, e)| r == e).count());
+    // The exit status: a failed replay or an unrecognised difference is an error; with
+    // `--exact`, so is anything that is not bit-identical.
+    if failed > 0 || t("differs") > 0 {
+        return Err(format!("{failed} replays failed, {} dispatches differ for a reason not recognised", t("differs")));
+    }
+    if o.exact && exact != ran {
+        return Err(format!("{} of {ran} replayed dispatches are not bit-identical", ran - exact));
+    }
     Ok(())
 }
 
