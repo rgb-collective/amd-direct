@@ -72,8 +72,9 @@ pub fn is_16bit(name: &str) -> bool {
 
 /// The GFX12 opcode. VOP3 encodes the e64 forms of VOP2 at 0x100 + op, VOP1 at 0x180 + op and
 /// VOPC at op in both generations, so a VOP3 opcode the table lacks follows from its e32 entry.
+/// The generated table covers the corpus; sdwa.rs and ops_extra.rs add what it lacks.
 pub fn op12(f: Format, op: u16) -> Option<u16> {
-    let t = |f, op| super::ops_gfx12::op(f, op).or_else(|| sdwa::op12(f, op));
+    let t = |f, op| super::ops_gfx12::op(f, op).or_else(|| sdwa::op12(f, op)).or_else(|| super::ops_extra::op12(f, op));
     t(f, op).or_else(|| match (f, op) {
         (Format::Vop3, 0x000..=0x0FF) => t(Format::Vopc, op),
         (Format::Vop3, 0x100..=0x13F) => t(Format::Vop2, op - 0x100).map(|o| o + 0x100),

@@ -447,3 +447,25 @@ Not tested: the private (scratch) aperture, which needs a scratch ring; and noth
 - rdna2::vop3 is private, so other rdna4 submodules cannot call it as the brief suggests. vflat.rs builds VOP1/VOP2 Inst values itself and runs them through alu().
 - crate::open() and crate::run() in main.rs are reachable from submodules, so a hardware probe can live in a class's own file with only a one-line match arm in main.rs. The probe is rerunnable: `./target/release/amd-direct ds-flat-probe full --while-playing`.
 - The commit message carries no co-author line, following the brief's rule against model or tool names in commit messages.
+
+## Instructions outside the corpus (f32 division helpers, global stores and atomics)
+A second producer of GFX10-style code (a compiler backend that lowers with `rdna4::lower_inst`) needs three groups GTA VI never uses. None has a corpus instance, so `tools/rdna4_check.sh` cannot cover them; they are covered by unit tests instead (`cargo test`, module `isa::ops_extra`): 384 single-instruction vectors and one 14-instruction program, each the gfx1013 encoding from LLVM's assembler lowered and compared byte for byte with LLVM's gfx1200 encoding of the expected text (`tools/gen_extra_vectors.py` writes them from the rule modules and also checks that both sides disassemble back to the text they came from).
+
+- **v_div_scale_f32, v_div_fmas_f32, v_div_fixup_f32**: same operands, new VOP3 opcodes (0x16d -> 0x2fc, 0x16f -> 0x237, 0x15f -> 0x227; LLVM and Mesa agree). v_div_scale_f32 is VOP3b, so its SGPR destination in bits 8-14 goes through the m0 / null renumbering like the three sources. v_div_fmas_f32 reads VCC implicitly on both generations; the encoding does not name it.
+- **global_store_dword, global_store_byte** with an SGPR base or `off`: one VGLOBAL store (store_b32 0x1a, store_b8 0x18), CU scope, same address arithmetic as the global loads, the 12-bit signed offset sign-extended to 24 bits.
+- **global_atomic_add / sub / umin / smin / umax / smax / and / or / xor / swap**, returning (glc) or not, with an SGPR base or `off`: one VGLOBAL atomic. glc becomes th:TH_ATOMIC_RETURN and every atomic gets scope:SCOPE_DEV, the same mapping as the buffer and image atomics.
+
+**Tables.** `names_gfx10.rs` and `ops_gfx12.rs` are generated from the corpus, so the names and ALU opcodes of these instructions are in the hand-kept `src/isa/ops_extra.rs`, which `Inst::name()` and `rdna4::op12` fall back to. The names are load-bearing: `vop3b()` finds the VOP3b sdst by name and `regs::vgprs` finds FLAT data and destination registers by name, so an unnamed opcode would keep GFX10's null number in sdst and would not count towards the spare-VGPR base.
+
+**Still unlowered (by choice, not in either user's code):**
+- `no GFX12 opcode`: the f64 forms v_div_scale_f64 / v_div_fmas_f64 / v_div_fixup_f64 (they have GFX12 opcodes; not requested and not checked).
+- `FLAT opcode outside the checked set`: global_store_short and the wider stores, the byte / short loads, global_atomic_inc / dec / cmpswap and every 64-bit atomic. cmpswap needs `regs::vgprs` to count two data registers first.
+- `FLAT with glc/slc/dlc`: any cache bit on a load or store, slc or dlc on an atomic.
+- `FLAT segment/opcode combination outside the checked set`: flat-segment and scratch stores other than the corpus's flat_store_dword, flat-segment atomics.
+- `global_* with an unusual saddr register`: ttmp, m0 or exec as the base, as for the loads.
+
+**Needs RDNA 4 hardware.**
+- Atomic scope: SCOPE_DEV is the GFX10 meaning (atomics are device scope) but Mesa emits GFX12 atomics at CU scope by default; whether device scope is needed or only slower is unmeasured, as for the buffer and image atomics.
+- Store scope: a default global store is lowered at CU scope. On GFX10 a store is only CU scope when it overwrites a whole cache line, so a dword or byte store there is in effect visible more widely. If a program stores with global_store_* and another CU reads the location back with a device-scope atomic or load in the same dispatch, GFX12 may need SCOPE_DEV on the store. Same open point as for buffer stores.
+- v_div_scale_f32 / v_div_fmas_f32 / v_div_fixup_f32 are taken to compute the same values on GFX12: LLVM defines them once for all generations (same operand model, same selection patterns, v_div_fmas with its implicit VCC) and Mesa lists them with the same operands. The special-case behaviour (denormal inputs, the scale decision, the fixup of infinities and zeros) has not been compared between generations on hardware.
+- Byte store: global_store_b8 is taken to write the low 8 bits of vdata, as global_store_byte does.

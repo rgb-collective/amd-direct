@@ -12,6 +12,13 @@ shared apertures (high dword 0x70000000, 0x80000000) to the ones the Linux drive
 (0x10000000, 0x20000000): hi - (((hi + 0x10000000) >>s 31) & 0x60000000), built in the two
 spare VGPRs ctx.tmp and ctx.tmp + 1.
 
+Global stores and atomics (none in the corpus; tools/gen_extra_vectors.py builds test vectors
+from this module): global_store_dword / byte are global_store_b32 / b8 with the same operands.
+The 32-bit atomics get their GFX12 names (the operand type as a suffix, smin / umin as
+min_i32 / min_u32) and keep their operands. GFX12 has no glc: on an atomic it meant "return the
+value from before the operation", which is th:TH_ATOMIC_RETURN, and every atomic gets
+scope:SCOPE_DEV because GFX10 atomics always act at device scope.
+
 s_setreg_b32 of FLAT_SCR_LO / HI lowers to nothing: the scratch base is set by the hardware."""
 import re
 
@@ -28,6 +35,9 @@ DS = {
     "ds_read_addtid_b32": "ds_load_addtid_b32", "ds_write_addtid_b32": "ds_store_addtid_b32",
 }
 LOADS = {"dword": "b32", "dwordx2": "b64", "dwordx3": "b96", "dwordx4": "b128"}
+STORES = {"dword": "b32", "byte": "b8"}
+ATOMICS = {"swap": "swap_b32", "add": "add_u32", "sub": "sub_u32", "smin": "min_i32", "umin": "min_u32",
+           "smax": "max_i32", "umax": "max_u32", "and": "and_b32", "or": "or_b32", "xor": "xor_b32"}
 # The apertures: what the PS5 programs address, and what the amdgpu kernel driver programs.
 PS5_PRIVATE, PS5_SHARED, PRIVATE, SHARED = 0x70000000, 0x80000000, 0x10000000, 0x20000000
 
@@ -44,6 +54,16 @@ def expect(o, ctx):
     if m:
         if re.search(r" (glc|slc|dlc|lds)\b", rest): return None
         return [f"{m.group(1)}_load_{LOADS[m.group(2)]} {rest}"]
+    m = re.fullmatch(r"global_store_(dword|byte)", mn)
+    if m:
+        if re.search(r" (glc|slc|dlc)\b", rest): return None
+        return [f"global_store_{STORES[m.group(1)]} {rest}"]
+    m = re.fullmatch(r"global_atomic_(\w+)", mn)
+    if m and m.group(1) in ATOMICS:
+        if re.search(r" (slc|dlc)\b", rest): return None
+        returns = rest.endswith(" glc")
+        if returns: rest = rest[:-len(" glc")]
+        return [f"global_atomic_{ATOMICS[m.group(1)]} {rest}{' th:TH_ATOMIC_RETURN' if returns else ''} scope:SCOPE_DEV"]
     if mn == "flat_store_dword":
         m = re.fullmatch(r"v\[(\d+):(\d+)\], (v\d+)", rest)
         if not m: return None

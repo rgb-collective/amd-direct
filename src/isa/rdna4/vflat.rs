@@ -16,6 +16,20 @@
 //! offset. Global and scratch loads count on vmcnt on GFX10 and on loadcnt on GFX12; a flat
 //! store counts on both the store and the LDS counter in both (vscnt + lgkmcnt, storecnt + dscnt).
 //!
+//! Global stores and atomics (not in the game's programs; other producers of GFX10 code use
+//! them) are one VGLOBAL instruction each, with the address formed as for the loads. A store
+//! takes vdata; an atomic takes vdata and, when it returns the previous value, vdst. A store and
+//! an atomic that returns nothing count on vscnt / storecnt, a returning atomic on vmcnt /
+//! loadcnt, which is the split mod.rs already translates waits by.
+//!
+//! Cache policy. GFX10 has the glc, slc and dlc bits, GFX12 a coherence scope (CU 0, SE 1,
+//! device 2, system 3; dword 1 bits 19:18) and a temporal hint (bits 22:20). On an atomic glc
+//! does not select a cache level: it asks for the value the memory held before the operation,
+//! which on GFX12 is bit 0 of the temporal hint (TH_ATOMIC_RETURN; LLVM refuses a returning
+//! atomic without it). A GFX10 atomic always has device scope, so every atomic is given
+//! SCOPE_DEV, as vbuffer.rs and vimage.rs do for theirs. Loads and stores are lowered only with
+//! all three bits clear (scope CU, regular hint), and atomics only without slc and dlc.
+//!
 //! Flat-segment accesses pick LDS, scratch or global memory by address: the 4 GB shared (LDS) and
 //! private (scratch) apertures start at the two 16-bit bases in SH_MEM_BASES, shifted left 48
 //! (readable in a program as src_shared_base / src_private_base). The PS5 has private = 0x7000
@@ -54,22 +68,47 @@ const TARGET_SHARED_HI: u32 = 0x2000_0000;
 const HWREG_FLAT_SCR_LO: u32 = 20;
 const HWREG_FLAT_SCR_HI: u32 = 21;
 
-/// The GFX12 opcode of the GFX10 load/store opcodes this file has checked.
-fn op12(op: u32) -> Option<u32> {
+/// Coherence scope of the whole device, and temporal-hint bit 0 on an atomic: return the value
+/// the memory held before the operation.
+const SCOPE_DEV: u32 = 2;
+const TH_ATOMIC_RETURN: u32 = 1;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Load,
+    Store,
+    Atomic,
+}
+
+/// The GFX12 opcode and the kind of the GFX10 opcodes this file has checked against the
+/// reference assembler (the 7-bit opcode, the same in all three segments).
+fn op12(op: u32) -> Option<(u32, Kind)> {
+    use Kind::*;
     Some(match op {
-        0x0C => 0x14, // *_load_dword   -> *_load_b32
-        0x0D => 0x15, // *_load_dwordx2 -> *_load_b64
-        0x0F => 0x16, // *_load_dwordx3 -> *_load_b96
-        0x0E => 0x17, // *_load_dwordx4 -> *_load_b128
-        0x1C => 0x1A, // *_store_dword  -> *_store_b32
+        0x0C => (0x14, Load),   // *_load_dword   -> *_load_b32
+        0x0D => (0x15, Load),   // *_load_dwordx2 -> *_load_b64
+        0x0F => (0x16, Load),   // *_load_dwordx3 -> *_load_b96
+        0x0E => (0x17, Load),   // *_load_dwordx4 -> *_load_b128
+        0x18 => (0x18, Store),  // *_store_byte   -> *_store_b8
+        0x1C => (0x1A, Store),  // *_store_dword  -> *_store_b32
+        0x30 => (0x33, Atomic), // *_atomic_swap  -> *_atomic_swap_b32
+        0x32 => (0x35, Atomic), // *_atomic_add   -> *_atomic_add_u32
+        0x33 => (0x36, Atomic), // *_atomic_sub   -> *_atomic_sub_u32
+        0x35 => (0x38, Atomic), // *_atomic_smin  -> *_atomic_min_i32
+        0x36 => (0x39, Atomic), // *_atomic_umin  -> *_atomic_min_u32
+        0x37 => (0x3A, Atomic), // *_atomic_smax  -> *_atomic_max_i32
+        0x38 => (0x3B, Atomic), // *_atomic_umax  -> *_atomic_max_u32
+        0x39 => (0x3C, Atomic), // *_atomic_and   -> *_atomic_and_b32
+        0x3A => (0x3D, Atomic), // *_atomic_or    -> *_atomic_or_b32
+        0x3B => (0x3E, Atomic), // *_atomic_xor   -> *_atomic_xor_b32
         _ => return None,
     })
 }
 
-/// One VFLAT / VSCRATCH / VGLOBAL instruction with the default cache policy. `saddr` is in
-/// target numbering.
-fn vflat(seg: u32, op: u32, saddr: u32, vdst: u32, sve: bool, vdata: u32, vaddr: u32, offset: i32) -> [u32; 3] {
-    [0x3B << 26 | seg << 24 | op << 14 | saddr, vdst | (sve as u32) << 17 | vdata << 23, vaddr | (offset as u32 & 0xFF_FFFF) << 8]
+/// One VFLAT / VSCRATCH / VGLOBAL instruction. `saddr` is in target numbering; `cpol` is the
+/// scope in bits 1:0 and the temporal hint in bits 4:2 (0: CU scope, regular hint).
+fn vflat(seg: u32, op: u32, saddr: u32, vdst: u32, sve: bool, cpol: u32, vdata: u32, vaddr: u32, offset: i32) -> [u32; 3] {
+    [0x3B << 26 | seg << 24 | op << 14 | saddr, vdst | (sve as u32) << 17 | cpol << 18 | vdata << 23, vaddr | (offset as u32 & 0xFF_FFFF) << 8]
 }
 
 /// A VOP2 instruction in source numbering; `src0` is a 9-bit operand (0xFF: `literal`).
@@ -120,7 +159,7 @@ fn flat_store(op: u32, a: u32, d: u32, cx: &Cx) -> Result<Vec<u32>, Todo> {
     for i in &seq {
         alu(i)?.encode(&mut w);
     }
-    w.extend(vflat(SEG_FLAT, op, sgpr(SADDR_NONE), 0, false, d, lo, 0));
+    w.extend(vflat(SEG_FLAT, op, sgpr(SADDR_NONE), 0, false, 0, d, lo, 0));
     Ok(w)
 }
 
@@ -128,22 +167,26 @@ pub fn lower(i: &Inst, cx: &Cx) -> Result<Vec<u32>, Todo> {
     if i.stray_bits().0 != 0 {
         return Err("FLAT with reserved bits set");
     }
-    // glc/slc/dlc select a cache policy; GFX12 has scope and temporal-hint fields instead. The
-    // corpus only uses the default (all clear -> scope CU, regular temporal hint: all clear).
-    if i.get("glc") | i.get("slc") | i.get("dlc") != 0 {
-        return Err("FLAT with glc/slc/dlc");
-    }
+    let (op, kind) = op12(i.get("op")).ok_or("FLAT opcode outside the checked set")?;
+    // glc/slc/dlc select a cache policy; GFX12 has scope and temporal-hint fields instead. Loads
+    // and stores are only lowered with the default (all clear -> scope CU, regular temporal
+    // hint: all clear). On an atomic glc means "return the previous value" (see the file comment).
+    let glc = i.get("glc") != 0;
+    let cpol = match kind {
+        Kind::Atomic if i.get("slc") | i.get("dlc") == 0 => SCOPE_DEV | if glc { TH_ATOMIC_RETURN << 2 } else { 0 },
+        _ if i.get("glc") | i.get("slc") | i.get("dlc") == 0 => 0,
+        _ => return Err("FLAT with glc/slc/dlc"),
+    };
     if i.get("lds") | i.get("nv") != 0 {
         return Err("FLAT with lds or nv");
     }
     let (seg, saddr) = (i.get("seg"), i.get("saddr"));
-    let op = op12(i.get("op")).ok_or("FLAT opcode outside the checked set")?;
-    let store = i.get("op") == 0x1C;
+    let store_dword = i.get("op") == 0x1C;
     // 12 bits, signed for global and scratch.
     let offset = (i.get("offset") as i32) << 20 >> 20;
     let (addr, data, vdst) = (i.get("addr"), i.get("data"), i.get("vdst"));
     match seg {
-        SEG_GLOBAL if !store => {
+        SEG_GLOBAL => {
             // An SGPR pair or vcc as the 64-bit base; anything else in the field (m0, exec, ttmp)
             // is not something the checked programs do.
             let saddr12 = match saddr {
@@ -151,16 +194,23 @@ pub fn lower(i: &Inst, cx: &Cx) -> Result<Vec<u32>, Todo> {
                 s if s <= VCC_LO => s,
                 _ => return Err("global_* with an unusual saddr register"),
             };
-            Ok(vflat(SEG_GLOBAL, op, saddr12, vdst, false, 0, addr, offset).to_vec())
+            // GFX10 reads vdst only where a value comes back and vdata only where one goes in;
+            // the other field is left zero, as the reference assemblers leave it.
+            let (vdst, data) = match kind {
+                Kind::Load => (vdst, 0),
+                Kind::Store => (0, data),
+                Kind::Atomic => (if glc { vdst } else { 0 }, data),
+            };
+            Ok(vflat(SEG_GLOBAL, op, saddr12, vdst, false, cpol, data, addr, offset).to_vec())
         }
-        SEG_SCRATCH if !store => {
+        SEG_SCRATCH if kind == Kind::Load => {
             // Only "vaddr, off": base + VGPR + offset, which GFX12 selects with sve.
             if saddr != SADDR_NONE {
                 return Err("scratch_* with saddr");
             }
-            Ok(vflat(SEG_SCRATCH, op, sgpr(SADDR_NONE), vdst, true, 0, addr, offset).to_vec())
+            Ok(vflat(SEG_SCRATCH, op, sgpr(SADDR_NONE), vdst, true, cpol, 0, addr, offset).to_vec())
         }
-        SEG_FLAT if store => {
+        SEG_FLAT if store_dword => {
             if saddr != SADDR_NONE {
                 return Err("flat_* with saddr");
             }

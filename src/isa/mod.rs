@@ -11,6 +11,7 @@ pub mod check;
 pub mod fields;
 pub mod layout;
 pub mod names_gfx10;
+pub mod ops_extra;
 pub mod ops_gfx12;
 pub mod rdna2;
 pub mod rdna4;
@@ -77,7 +78,10 @@ fn bits(v: u32, lo: u32, n: u32) -> u32 {
 
 impl Inst {
     pub fn name(&self) -> &'static str {
-        names_gfx10::name(self.format, self.op)
+        match names_gfx10::name(self.format, self.op) {
+            "" => ops_extra::name(self.format, self.op),
+            n => n,
+        }
     }
 
     pub fn len_dwords(&self) -> usize {
