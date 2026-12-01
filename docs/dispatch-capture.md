@@ -30,6 +30,19 @@ V 2 U 4 w                   # buffer 2: V# is user-data words 4..7; written only
 E
 ```
 
+Programs that pick a descriptor out of a descriptor-table buffer by a scalar index (the game's
+skinning programs do: two buffers each) need two more line kinds:
+
+```
+I 0 T 1 0x40                # index 0: the dword at table 1 + 0x40
+I 1 B 0 0x120 U 7 0x150     # index 1: the dword at buffer 0's base + user_data[7] * 0x150 + 0x120
+V 5 I 0 3 r                 # buffer 5: its V# is the 16 bytes at buffer 3's base + (index 0 << 4); read
+```
+
+An index is evaluated after the buffers it refers to are resolved; a `V ... I` line may only refer
+to buffers and indices listed before it. A read that fails (unmapped, outside the buffer's range)
+makes the dependent buffer `unmapped`.
+
 Tables are listed before anything that refers to them. A V# is the GFX10 buffer descriptor:
 word0 = base address low 32 bits, word1 bits 15:0 = base address bits 47:32, word1 bits 29:16 =
 stride, word2 = number of records. The buffer's byte range is `[base, base + size)` with
