@@ -1,0 +1,25 @@
+# Image-writing programs to capture first, most useful first (see tools/access_export_images.py --only).
+# All are in the `first` set: 2D stores from a 2D thread grid, static tables and descriptors,
+# samplers built from immediates. Sizes are threads x the group counts recorded with the program.
+# None writes a buffer. "implicit" marks sampling sites that take the level of detail from lane
+# differences, where the emulator samples level zero: a mismatch there is not a replay error.
+0afc6c834117edb6  # 1280x720   RGBA image_load -> image_store, bounds from one buffer: a plain copy, no sampler
+5d22dde2e0bee300  # 640x360    13 bilinear RGB taps of a 1280x720 image, luma-weighted; float or packed 9:9:9:5 store
+40d6dd3a8e052e56  # 1280x720   four RGB loads, luma-weighted average: full to half resolution
+4a322238c6e89106  # 80x48      nine RGB taps plus one load, packed 9:9:9:5 store: a small level of the same chain
+cb6227ed65c91bec  # 320x184    13 RGBA taps, four stores through local data storage
+10513754a42db54b  # 1280x720   3 RGB loads per pixel, 16-bit float filter with luma weights, local data storage
+b8a85ecc6755c77e  # 1280x720   same shape as 10513754a42db54b
+d6a6841f22c9c4c3  # 1472x832   16x16 groups, luma-weighted blur through local data storage
+d60eb0d645808888  # 1472x832   same family, two inputs
+d7aa5d3e2ab36616  # 736x416    same family, two outputs
+c819656a7085184b  # 1280x720   six RGB taps and depth, luma weights, five outputs (four RGBA)
+aebf4003c2b2a959  # 1280x720   depth gathers plus one RGBA tap, one RGBA output
+66adf1d6caa2c27b  # 2560x1440  six inputs, hash noise, luma and 1/2.2 power constants, RGBA rewritten in place; 3 implicit taps
+00a1ceea7ec0b871  # 2560x1440  twelve inputs (2D, 2D array, two RGB volumes), 39 implicit point taps, RGBA rewritten in place
+8743e38c33c948fe  # 2560x1440  fifteen inputs, six outputs, CIE Lab distance and neighbourhood min/max
+575bb033ffb6b42c  # 2560x1440  twenty inputs, eleven outputs, luma weights, packed 9:9:9:5 stores
+2962b607cf28550f  # indirect   26 inputs, 74 taps, spherical-harmonic constants, nine RGBA outputs
+7f06d3dfb60c199d  # indirect   20 inputs, same family as 2962b607cf28550f
+713c5fce76f8fc05  # indirect   12 inputs, spherical-harmonic constants, level-of-detail taps, six outputs
+e8d5b1631ed917e6  # indirect   16 inputs, same family as 713c5fce76f8fc05

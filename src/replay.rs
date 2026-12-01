@@ -27,9 +27,16 @@ pub struct Range {
     pub offset: u64,
 }
 
+/// The manifest format this reader understands (`kdcap`), and the range kinds it can place in
+/// guest memory. Every `before` range is copied to its guest address as it is, so a range whose
+/// bytes are not what the GPU addresses there (an image in another layout) must not be loaded.
+pub const KDCAP: u64 = 1;
+const RANGE_KINDS: [&str; 3] = ["table", "buffer", "args"];
+
 #[derive(Debug, Default)]
 pub struct Capture {
     pub stem: String,
+    pub version: u64,
     pub seq: u64,
     pub frame: u64,
     pub hash: String,
@@ -78,6 +85,7 @@ impl Capture {
             let n = |i: usize| -> Result<u64, String> { num(v.get(i).ok_or(format!("{key}: missing value"))?) };
             let three = || -> Result<[u32; 3], String> { Ok([n(0)? as u32, n(1)? as u32, n(2)? as u32]) };
             match key {
+                "kdcap" => c.version = n(0)?,
                 "seq" => c.seq = n(0)?,
                 "frame" => c.frame = n(0)?,
                 "hash" => c.hash = v.first().ok_or("hash")?.to_string(),
@@ -131,6 +139,12 @@ impl Capture {
     pub fn unusable(&self) -> Option<String> {
         if !self.complete {
             return Some("manifest incomplete".into());
+        }
+        if self.version > KDCAP {
+            return Some(format!("manifest format {} (this reader knows {KDCAP})", self.version));
+        }
+        if let Some(r) = self.ranges.iter().find(|r| !RANGE_KINDS.contains(&r.kind.as_str())) {
+            return Some(format!("range kind {} is not known to this reader", r.kind));
         }
         if self.scratch_en {
             return Some("uses scratch memory".into());
@@ -489,4 +503,39 @@ pub fn cmd(dev: &Device, dir: &str, only: &[String], o: &Options) -> Result<(), 
     println!("  {:4} different for a reason not recognised", t("differs"));
     println!("{} programs replayed, {} of them identical in every replayed dispatch", by_hash.len(), by_hash.values().filter(|(r, e)| r == e).count());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(name: &str, manifest: &str) -> Capture {
+        let dir = std::env::temp_dir().join(format!("amd-direct-replay-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{name}.txt")), manifest).unwrap();
+        std::fs::write(dir.join(format!("{name}.bin")), vec![0u8; 8192]).unwrap();
+        let c = Capture::load(dir.to_str().unwrap(), name).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        c
+    }
+
+    const HEAD: &str = "seq 1\nframe 2\nhash 5d22dde2e0bee300\nkind direct\ndims 80 45 1\nnum_thread 8 8 1\nwave_size 64\n";
+
+    #[test]
+    fn buffer_manifest_is_usable() {
+        let c = load("000001_a", &format!("kdcap 1\n{HEAD}range before table 0 0x1000 4096 ok 0\nrange after buffer 1 0x2000 64 ok 4096\nend\n"));
+        assert_eq!(c.unusable(), None);
+    }
+
+    #[test]
+    fn image_manifest_is_refused() {
+        // An image range parses like a buffer range (its layout word is an eighth field), so it
+        // has to be refused by kind and by format number, not by a parse error.
+        let image = "tsharp 1 0x0 0x0 0x0 0x0 0x0 0x0 0x0 0x0\nrange before image 1 0x1234500000 4096 ok 0 linear\n";
+        let c = load("000002_b", &format!("kdcap 2\n{HEAD}{image}end\n"));
+        assert_eq!(c.ranges.len(), 1);
+        assert!(c.unusable().unwrap().contains("manifest format 2"));
+        let c = load("000003_c", &format!("kdcap 1\n{HEAD}{image}end\n"));
+        assert!(c.unusable().unwrap().contains("range kind image"));
+    }
 }

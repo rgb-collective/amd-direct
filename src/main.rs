@@ -4,6 +4,7 @@ mod probe16;
 mod replay;
 mod scenarios;
 mod sdwa_hw;
+mod tex_probe;
 mod vflat_probe;
 mod vkref;
 
@@ -299,6 +300,9 @@ fn main() {
             open().and_then(|dev| replay::cmd(&dev, &dir, &only, &o))
         }
         "sdwa-hw" => sdwa_hw::cmd_hw(&args),
+        "tex-probe" => tex_probe::cmd(&args),
+        "tex-probe-map" => tex_probe::cmd_map(&args),
+        "isa-tex-layouts" => tex_probe::cmd_layouts(&args),
         "half16-probe" => probe16::probe(args.get(2).map(String::as_str).filter(|a| !a.starts_with("--"))),
         "ds-flat-probe" => vflat_probe::run(args.iter().any(|a| a == "full")),
         "m2-clear" => scenarios::clear(false),

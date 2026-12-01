@@ -104,3 +104,118 @@ Limits, from the environment (the hook does nothing at all unless the first is s
   (default 0: skip dispatches before this frame), `KYTY_DISPATCH_CAPTURE_AFTER_SECS` (default 0:
   skip dispatches in the first so many seconds after the emulator started; gameplay begins
   roughly 110-160 s after launch).
+
+## Images and samplers (proposed extension)
+
+Second scope: programs that also use images, still with every table and descriptor at a constant
+place and no memory addressed from vector registers. `tools/access_export_images.py` writes their
+plans to `out/capture_plans_images.txt` (`--set first`: the programs that write only 2D images from
+a 2D thread grid; `writers`: every image writer; `images`: every image user; `--only <file>` keeps
+a list of hashes, such as `tools/image_capture_first.txt`). `tools/image_census.py` lists and
+classifies the image writers. The buffer-only file stays as it is; `--set buffers` reproduces it
+byte for byte.
+
+### Plan lines
+
+```
+X 1 T 2 0x40 w 2D lz        # image 1: its T# (8 dwords) is at table 2 + 0x40; written
+X 0 T 2 0x0 r 2D lz         # image 0: T# at table 2 + 0x0; read
+X 3 U 8 w 2Da lz            # image 3: T# is user-data words 8..15
+S 8 B 5 0x420               # sampler 8: its S# (4 dwords) is at byte 0x420 of buffer 5 (a V line)
+S 9 T 0 0x60                # sampler 9: S# at table 0 + 0x60
+S 10 U 4                    # sampler 10: S# is user-data words 4..7
+```
+
+- The image line is `X` because `T` is the table line and `I` the index line of scalar-indexed
+  descriptors, which starts with the same four words (`I <id> T <table> <offset>`).
+- Ids are the descriptor numbers of the access plan; V, X and S lines share one id space. X and S
+  lines follow the V lines, and an `S .. B` line follows the V line of its buffer.
+- Access is `r`, `w`, `rw` or `q`. `q`: the program only asks for the image's size
+  (`image_get_resinfo`), so the T# is needed and the texels are not.
+- `<dim>` is the `dim:` of the sites that use the T# (`1D 2D 3D cube 1Da 2Da`, `mixed` if they
+  differ). The instruction's `dim:` decides how many coordinates it takes; the T#'s TYPE is in the
+  capture.
+- `lz`: every site addresses level zero of the view (`image_load`, `image_store`, `*_lz`,
+  `image_get_resinfo`). `lod`: some site names a level (`image_load_mip`, `image_store_mip`,
+  `image_sample`, `image_sample_l`, ...), so any level of the view can be touched. The level a
+  `lz` site reaches is still subject to the MIN_LOD fields of the T# and the S#.
+- A sampler whose four words are immediates in the code has no line: the code builds it. This is
+  the case for every sampling site of the `first` and `writers` sets; one program of the `images`
+  set has an `S .. B` line. `tools/sampler_check.py <plan file>` checks it by executing the scalar
+  code on random inputs. In the 294 programs of the `images` set the immediates are
+  `{0x92 | 0 | 0x3092 | 0x1b6 | 0x180 | 0x36, 0xfff000, 0x5000000 | 0x6500000 | 0xa500000, 0}`:
+  clamp to the last texel, wrap, or clamp to the border in x/y/z (word 0 bits 8:0), a depth
+  comparison at 113 of the 1,582 sites (0x3000), every level allowed, and point (0x5000000),
+  bilinear (0x6500000) or trilinear (0xa500000) filtering. Word 3 is always 0, so a border is
+  transparent black and no site reads the border colour table.
+- `image_sample` and `image_gather4` without `_lz` or `_l` have no level operand: the hardware
+  derives the level of detail from the coordinates in neighbouring lanes. The emulator samples
+  level zero at such a site in a compute program, so the two results can differ wherever the view
+  has more than one level. Six programs of the `first` set have such sites; the block comment of
+  a program says so.
+- A hook that does not know `X` and `S` lines must reject the whole block (the version-1 hook does:
+  an unknown line kind invalidates its program), so an image program is never captured without its
+  textures. The version-1 hook also leaves out a plan that has no written `V` line; 143 of the 163
+  programs of the `first` set have none, so a hook that reads `X` lines has to count a written
+  image as well.
+
+### Manifest lines
+
+A manifest that holds any of these says `kdcap 2`. A reader must refuse a `kdcap` above the one it
+knows and any `range` kind it does not know: an image range has the seven positional fields of a
+buffer range, so a reader that checks neither copies the bytes to the T#'s address whatever their
+layout and replays against them. `src/replay.rs` makes both checks (`KDCAP`, `RANGE_KINDS`).
+
+```
+tsharp 1 0x.. 0x.. 0x.. 0x.. 0x.. 0x.. 0x.. 0x..     # the T# as read at the plan's place
+image 1 w type 9 format 71 tile 0x1b width 640 height 360 depth 1 levels 0-0/1 layers 0-0 pitch 640 compressed 0 current host kyty 2
+image 2 w null                                       # the T# has no base address: no range lines
+ssharp 8 0x.. 0x.. 0x.. 0x..                         # the S# as read at the plan's place
+range before image 1 0x1234500000 1843200 ok 8192 linear
+range after image 1 0x1234500000 1843200 ok 1851392 linear
+```
+
+- `tsharp` and `ssharp` are the raw descriptor dwords, read from guest memory by the hook itself.
+  The table page (or buffer) that holds them is in the blob anyway; the lines save the reader the
+  chain walk and let it check its own.
+- `image <id> <access>` restates what decides the byte range and the replay route, decoded from
+  the T#: TYPE (word 3 bits 31:28), FORMAT (word 1 bits 28:20), tile mode (word 3 bits 24:20),
+  extent, the view's levels `first-last` out of `count` stored levels (BASE_LEVEL, LAST_LEVEL,
+  MAX_MIP + 1), the view's layers (BASE_ARRAY to DEPTH), and COMPRESSION_EN (word 6 bit 21).
+  `pitch` is the row length of level 0 in elements, in the layout of the image's ranges.
+  `current guest|host` says which copy held the current contents when the hook read them: guest
+  memory, or only the emulator's host image. `kyty <n>` is the index of the renderer's image with
+  the same eight dwords, or -1 if it bound none (then its Vulkan run did not read or write it).
+- `range <before|after> image <id> <address> <size> <status> <offset> <layout>`: the texel bytes
+  of the whole resource, every stored level and layer, `address` being the T#'s base address
+  (words 0 and 1 bits 7:0, shifted left by 8) and `size` the resource's size in the layout named.
+  `before` for every image with access `r`, `w` or `rw` (a written image keeps what it held where
+  the program does not store); `after` for `w` and `rw`, once the host GPU has run the dispatch.
+- `<layout>` is `guest` or `linear`. `guest`: the bytes as the PS5 GPU addresses them at that
+  address in the T#'s tile mode. They can be mapped in place for tile modes 0, 1, 5 and 9 without
+  compression; modes 0x18, 0x1b and 0x11 need a shadow copy in another layout. `linear`: the same
+  resource laid out as tile mode 0 (rows padded to the linear pitch, smallest level first), for
+  images the hook can only obtain detiled; the reader maps it anywhere and points a copy of the T#
+  at it with tile mode 0 and the compression bits cleared. The linear pitch is the level's width
+  rounded up to 256 bytes: a 736-wide level of 4-byte texels has rows of 768, an 80-wide one rows
+  of 128. A range is stored once per phase, address, size and layout; a buffer range over the
+  same memory is guest bytes and is not a substitute for a `linear` image range.
+- When the host image is the current copy the bytes come from the renderer's download path, not
+  from guest memory, and never through a call that writes them back into guest memory or changes
+  the image's dirty state.
+- A T# that is all zero or has no base address is written as `image <id> <access> null` and has
+  no range line: a program may list an image that only one of its branches uses
+  (5d22dde2e0bee300 stores to one of two targets, chosen by a flag). It must not be a range
+  status, because the hook and the reader both treat any range that is not `ok` as "this dispatch
+  cannot be replayed": the hook keeps only the first such capture of a program and the reader
+  skips it.
+- New range status: `nodownload` (the host image is current and cannot be read back:
+  multisampled, depth with compressed metadata, ...). `q` images have no range. `unmapped` and
+  `truncated` are as for buffers; a 2560x1440 16-bit RGBA target is 29.5 MB, above the default
+  16 MiB range limit, and twenty of them are more than the default 512 MiB for all blobs.
+- A sampler with BORDER_COLOR_TYPE 3 (word 3 bits 31:30) reads the border colour table, which no
+  line describes yet: such a dispatch is written with `note border_table <sampler id>` and is not
+  replayable.
+- Metadata surfaces (the address in T# words 6 and 7) are not captured: an image with
+  COMPRESSION_EN is delivered expanded, with `compressed 1` on its `image` line telling the reader
+  to clear the bit in its copy of the T#.

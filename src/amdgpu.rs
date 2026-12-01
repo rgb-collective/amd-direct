@@ -63,6 +63,7 @@ unsafe extern "C" {
     fn amdgpu_device_deinitialize(dev: DevH) -> c_int;
     fn amdgpu_get_marketing_name(dev: DevH) -> *const c_char;
     fn amdgpu_query_info(dev: DevH, id: u32, size: u32, value: *mut c_void) -> c_int;
+    fn amdgpu_query_gpu_info(dev: DevH, info: *mut c_void) -> c_int;
     fn amdgpu_bo_alloc(dev: DevH, req: *mut BoAllocRequest, bo: *mut BoH) -> c_int;
     fn amdgpu_bo_free(bo: BoH) -> c_int;
     fn amdgpu_create_bo_from_user_mem(
@@ -211,6 +212,16 @@ impl Device {
             cu_active: u32_at(48),
             wave_size: u32_at(240),
         })
+    }
+
+    /// GB_ADDR_CONFIG as the kernel reports it. GFX10: NUM_PIPES (log2) in bits 2:0,
+    /// PIPE_INTERLEAVE_SIZE 5:3, MAX_COMPRESSED_FRAGS 7:6, NUM_PKRS (log2) 10:8. The pipe and packer
+    /// counts select the swizzle patterns of the pipe-dependent tile modes (the X and T modes).
+    pub fn gb_addr_cfg(&self) -> Result<u32, String> {
+        // struct amdgpu_gpu_info is 416 bytes with gb_addr_cfg at offset 96.
+        let mut raw = [0u64; 64];
+        check(unsafe { amdgpu_query_gpu_info(self.dev, raw.as_mut_ptr().cast()) }, "gpu info")?;
+        Ok((raw[12] & 0xFFFF_FFFF) as u32)
     }
 
     /// A CPU-visible buffer mapped at a GPU virtual address, readable, writable and executable.
