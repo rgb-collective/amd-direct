@@ -263,14 +263,20 @@ fn linear_to_srgb(v: f32) -> f32 {
 }
 
 impl Format {
-    /// Whether [`Format::decode`] and [`to_rgb8`] handle this format: the unorm, sRGB and
-    /// float colour formats with elements of a power-of-two size.
+    /// Whether [`Format::decode`] and [`to_rgb8`] handle this format: the unorm, sRGB, float
+    /// and shared-exponent colour formats with elements of a power-of-two size.
     pub fn viewable(&self) -> bool {
-        matches!(self.kind, Unorm | Srgb | Float) && !self.comps.is_empty() && self.bytes.is_power_of_two()
+        matches!(self.kind, Unorm | Srgb | Float | SharedExponent) && !self.comps.is_empty() && self.bytes.is_power_of_two()
+    }
+
+    /// Whether [`to_rgb8`] treats the values as linear light of unbounded range.
+    pub fn is_hdr(&self) -> bool {
+        matches!(self.kind, Float | SharedExponent)
     }
 
     /// The X, Y, Z, W values of one element as a shader reads them: unorm in 0..1, sRGB
-    /// converted to linear, floats as they are. Components the format lacks read 0, 0, 0, 1.
+    /// converted to linear, floats as they are, 5_9_9_9 as its three values. Components the
+    /// format lacks read 0, 0, 0, 1.
     pub fn decode(&self, element: &[u8]) -> Option<[f32; 4]> {
         if !self.viewable() || element.len() < self.bytes as usize {
             return None;
@@ -279,6 +285,14 @@ impl Format {
         raw[..self.bytes as usize].copy_from_slice(&element[..self.bytes as usize]);
         let raw = u128::from_le_bytes(raw);
         let mut out = [0.0, 0.0, 0.0, 1.0];
+        if self.kind == SharedExponent {
+            // Three 9-bit mantissas without a hidden bit, scaled by 2^(exponent - 15 - 9).
+            let scale = 2f32.powi((raw >> 27) as i32 - 24);
+            for (i, comp) in self.comps.iter().take(3).enumerate() {
+                out[i] = ((raw >> comp.shift) as u32 & 0x1ff) as f32 * scale;
+            }
+            return Some(out);
+        }
         for (i, comp) in self.comps.iter().enumerate() {
             let v = (raw >> comp.shift) as u32 & (((1u64 << comp.bits) - 1) as u32);
             out[i] = match (self.kind, comp.bits) {
@@ -297,8 +311,8 @@ impl Format {
 ///
 /// Unorm values are shown as stored (value * 255). sRGB formats are shown as stored too, since
 /// their bytes are already display-encoded (W, which has no transfer function, included).
-/// Float values are taken as linear light: multiplied by the exposure, clamped or compressed
-/// into 0..1, then sRGB-encoded. NaN shows as black.
+/// Float and 5_9_9_9 values are taken as linear light: multiplied by the exposure, clamped or
+/// compressed into 0..1, then sRGB-encoded. NaN shows as black.
 pub fn to_rgb8(format: &Format, level: &Level, slice: u32, view: &View) -> Result<Vec<u8>, String> {
     if !format.viewable() {
         return Err(format!("no RGB view of format {} ({})", format.number, format.name));
@@ -321,7 +335,7 @@ pub fn to_rgb8(format: &Format, level: &Level, slice: u32, view: &View) -> Resul
                 n => return Err(format!("DST_SEL value {n}")),
             };
             let shown = match format.kind {
-                Float => {
+                Float | SharedExponent => {
                     let scaled = (value * view.exposure).max(0.0);
                     let mapped = if view.compress { scaled / (1.0 + scaled) } else { scaled.min(1.0) };
                     if mapped.is_nan() { 0.0 } else { linear_to_srgb(mapped) }

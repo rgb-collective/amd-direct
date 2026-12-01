@@ -219,3 +219,98 @@ range after image 1 0x1234500000 1843200 ok 1851392 linear
 - Metadata surfaces (the address in T# words 6 and 7) are not captured: an image with
   COMPRESSION_EN is delivered expanded, with `compressed 1` on its `image` line telling the reader
   to clear the bit in its copy of the T#.
+
+### Replaying images (`src/image_replay.rs`, `src/replay.rs`)
+
+`amd-direct replay` reads manifest format 2. It refuses: a `kdcap` above 2, a range kind other
+than `table`, `buffer`, `args` and `image`, an image range in a format 1 manifest, an image
+range without `guest` or `linear`, any range that is not `ok` (`nodownload` included), any
+`note` line (`border_table` is the only one defined; one it does not know is taken to mean the
+same: something is missing), an S# with BORDER_COLOR_TYPE 3, an `image` line that contradicts
+its `tsharp` line (type, format, tile mode, width, height), a `linear` range whose `pitch` is not
+the linear layout's, a range shorter than its layout (every stored level and layer counted), a
+written image without a `before` range, a multisampled T#, a format without a layout, two T#s
+over the same memory that lay it out differently, and guest bytes of an X-mode T# whose base
+field has a non-zero low byte (the pipe-bank XOR: the contract does not say whether such bytes
+start at the 64 KiB boundary or at the address with the byte in it; a `linear` delivery of the
+same T# is accepted, and its copy's T# gets a clean base).
+
+Where a texture goes is decided from its T# and the layout word of its `before` range:
+
+- guest bytes in tile mode 0, 1, 5 or 9 without COMPRESSION_EN are mapped at the T#'s base
+  address with the buffers and tables, and the T# is left alone;
+- guest bytes in mode 0x11, 0x18 or 0x1b, `linear` bytes, and textures with COMPRESSION_EN get a
+  shadow copy: the texels are re-laid out with `tile` (a `linear` delivery is used as it is), put
+  at a free 64 KiB boundary above every captured range, and each T# over that memory is replaced,
+  where the plan says the program loads it (table page or user data), by the same T# with the
+  copy's base address, tile mode 0, and COMPRESSION_EN and WRITE_COMPRESS_ENABLE cleared. The
+  T# found at the plan's place must equal the `tsharp` line. The plan file is `plans.txt` in the
+  capture directory, else `out/capture_plans_images.txt`, else `--plans=FILE`.
+
+Several T#s can name one texture: a pass that reads one level of a mip chain and writes the
+next has two with the same base address and different BASE_LEVEL. They share the texture's
+ranges (stored once) and its place in the replay, each is patched where the plan locates it and
+keeps its own fields, and the written image is compared, described and shown through the T# the
+program stores with: its level, its format, its DST_SEL.
+
+Shadow copies are LINEAR: the probe (`src/tex_probe.rs`) found load, sample and store bit-exact
+in it for every shape and format, it is what a `linear` delivery already is, and it needs no
+alignment beyond 256 bytes. `--shadow=64kb_s` uses the standard 64 KiB swizzle instead; both
+give the same results on the synthetic captures.
+
+A written image is read back from where it was placed, and both it and the emulator's `after`
+range are turned into plain texels of the stored format, per level and layer, so padding never
+takes part. Differences are counted per component in units of the stored format: steps of a
+normalized or integer field, units in the last place of a float field, mantissa steps (at the
+larger exponent) of 5_9_9_9. A 32-bit integer target of a program that packs 5_9_9_9 by hand
+(the literal 0x7804000) is read as 5_9_9_9. Each image gets one of:
+
+- `identical`;
+- `nan`: bits differ and no value does (another NaN, a zero of the other sign, a 5_9_9_9 value
+  with another exponent);
+- `rounding`: no component is more than one unit apart (a store that rounds differently). Only
+  where something can round: a difference of one unit is `differs` in an integer or
+  block-compressed format, and in a program that has no floating-point instruction and no
+  sampling site and reads an image of the format it writes (a copy; sRGB excepted, whose
+  transfer function two GPUs need not round alike);
+- `filtering`: the program has a bilinear sampler, and every difference beyond one unit is at
+  most 2/256 (one filter-weight step per axis) of the spread of the sampled image around the same
+  place of the picture, within two output texels' worth of input texels plus one. The line gives
+  the largest difference as a fraction of that allowance;
+- `differs`.
+
+Every line that is not `identical` gives the number of differing texels and the worst and mean
+difference per component, and for a texture of several levels or layers which of them differ.
+`out/replay/images.tsv` has one row per written image. A written image whose `image` line says
+`kyty -1` was not bound by the emulator's run; if it differs, the line says so.
+
+What the classes let through, measured by replaying the downsample with one constant of its
+code changed: one of its 39 luma coefficients off by 5% stays within the filtering tolerance
+(at most 5 units, 0.12 of the allowance) and off by 0.1% within one unit; an output weight off
+by 12.5%, a reference moved by one texel, scaled by 0.1% or with one 16x16 block wrong is
+`differs`. A source size wrong by one texel in 1280 moves every tap by less than a filter-weight
+step and changes nothing.
+
+A copy cannot show a wrong layout that its source and target share: with the R_X equations
+deliberately broken, 0afc6c834117edb6 from R_X to R_X still compares identical (both sides are
+the same permutation of the same texels), while the downsample differs. That real R_X bytes
+are laid out as `tile` says rests on its tests against addrlib, and on a replay that filters.
+
+`amd-direct image-view <capture dir> [stem...] [--out=DIR]` replays the image-writing dispatches
+and writes captioned PNG files to `out/view/images/` (through `tools/image_png.py`): what the
+iGPU wrote, the emulator's, a difference map on a fixed scale, the image the program read, each
+also at 640x360, and one sheet per image.
+
+`amd-direct image-synth <dir>` writes 26 complete format 2 captures of 0afc6c834117edb6 (copy)
+and 5d22dde2e0bee300 (13-tap downsample) on a synthetic scene, with `plans.txt`: every route
+above, 8_8_8_8_UNORM, 16_16_16_16_FLOAT and 10_11_11_FLOAT sources, float and packed 5_9_9_9
+targets, a null and a bound-but-unused target, and three downsamples from level 0 of a texture
+into its level 1 (a shadow copy of four levels, a whole chain of eleven in place in 64KB_S, and
+three levels delivered linear). Their `after` bytes come from a CPU model that
+executes LLVM's text of the program. What they showed about the iGPU:
+
+- the copy is bit-exact in every layout and route;
+- its `image_store` to a half-float format rounds toward zero: against a model that rounds to
+  nearest about 80% of the texels are one unit off, against one that rounds toward zero 1%;
+- with taps between texel corners (a 1024x576 source) the result is up to 33 units from a model
+  with exact filter weights and within one unit of a model with weights in steps of 1/256.

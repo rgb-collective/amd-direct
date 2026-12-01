@@ -1198,3 +1198,18 @@ fn render_target_to_picture() {
     assert_eq!(rgb.len(), 200 * 150 * 3);
     assert_eq!(rgb[(3 * 200 + 129) * 3..][..3], [129, 3, 129 ^ 3]);
 }
+
+/// 5_9_9_9: three mantissas without a hidden bit under one exponent, value = m * 2^(e - 24).
+#[test]
+fn shared_exponent_values() {
+    let f = format_named("5_9_9_9_FLOAT").unwrap();
+    assert!(f.viewable() && f.is_hdr());
+    // Exponent 16: mantissa 256 is 1.0, 128 is 0.5; and 511 at exponent 31 is the largest value.
+    let element = (16u32 << 27 | 0 << 18 | 128 << 9 | 256).to_le_bytes();
+    assert_eq!(f.decode(&element), Some([1.0, 0.5, 0.0, 1.0]));
+    assert_eq!(f.decode(&(31u32 << 27 | 511).to_le_bytes()).unwrap()[0], 65408.0);
+    let level = Level { width: 1, height: 1, cols: 1, rows: 1, slices: 1, bytes: 4, data: element.to_vec() };
+    // Linear light: 1.0 is white, 0.5 is sRGB 188; compressed, 1.0 becomes 0.5.
+    assert_eq!(to_rgb8(f, &level, 0, &View::default()).unwrap(), [255, 188, 0]);
+    assert_eq!(to_rgb8(f, &level, 0, &View { compress: true, ..View::default() }).unwrap()[0], 188);
+}

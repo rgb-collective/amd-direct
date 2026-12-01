@@ -1,5 +1,8 @@
 mod demo;
 mod font;
+mod image_replay;
+mod image_synth;
+mod image_view;
 mod probe16;
 mod replay;
 mod scenarios;
@@ -279,7 +282,7 @@ fn main() {
     unsafe { std::env::set_var("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/radeon_icd.json") };
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("info");
-    let allow = cmd.starts_with("isa-") || cmd == "extract" || cmd == "spirv" || args.iter().any(|a| a == "--while-playing");
+    let allow = cmd.starts_with("isa-") || matches!(cmd, "extract" | "spirv" | "image-synth") || args.iter().any(|a| a == "--while-playing");
     if cmd != "info" && game_running() && !allow {
         eprintln!("kyty_emulator is running; not touching the GPU (pass --while-playing to override)");
         std::process::exit(2);
@@ -289,17 +292,25 @@ fn main() {
         "m1" => cmd_m1(),
         "sdwa-mov" => cmd_sdwa_mov(),
         "fixed-va" => cmd_fixed_va(),
-        "replay" => {
+        "replay" | "image-view" => {
             let dir = args.get(2).filter(|a| !a.starts_with("--")).cloned().unwrap_or_else(|| "out/capture/run1".into());
             let only: Vec<String> = args.iter().skip(3).filter(|a| !a.starts_with("--")).cloned().collect();
+            let value = |k: &str| args.iter().find_map(|a| a.strip_prefix(k)).map(str::to_string);
             let o = replay::Options {
                 exact: args.iter().any(|a| a == "--exact"),
                 ieee: args.iter().any(|a| a == "--ieee"),
                 dx10_clamp: !args.iter().any(|a| a == "--no-dx10-clamp"),
                 timeout: TIMEOUT,
+                plans: value("--plans="),
+                // Shadow copies are linear unless the standard 64 KiB swizzle is asked for.
+                shadow_mode: if value("--shadow=").is_some_and(|m| m.eq_ignore_ascii_case("64kb_s")) { amd_direct::tile::S_64KB } else { amd_direct::tile::LINEAR },
             };
-            open().and_then(|dev| replay::cmd(&dev, &dir, &only, &o))
+            match cmd {
+                "replay" => open().and_then(|dev| replay::cmd(&dev, &dir, &only, &o)),
+                _ => open().and_then(|dev| image_view::cmd(&dev, &dir, &only, &o, &value("--out=").unwrap_or_else(|| "out/view/images".into()))),
+            }
         }
+        "image-synth" => image_synth::cmd(&args),
         "sdwa-hw" => sdwa_hw::cmd_hw(&args),
         "tex-probe" => tex_probe::cmd(&args),
         "tex-probe-map" => tex_probe::cmd_map(&args),
