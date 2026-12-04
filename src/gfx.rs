@@ -105,9 +105,6 @@ pub use rectangle_fixture::ngg_rectangle_smoke;
 pub use startup_target::NativeStartupTarget;
 pub use triangle::{SmokeFrame, draw_smoke};
 
-const RAPHAEL_DEVICE_ID: u32 = 0x164e;
-const RAPHAEL_FAMILY: u32 = 149;
-const GFX1036_DISCOVERY: u32 = 10 << 16 | 3 << 8 | 6;
 const TIMEOUT: Duration = Duration::from_secs(2);
 
 const COLOR_TARGET_SLOTS: u32 = 8;
@@ -357,15 +354,16 @@ pub(crate) fn raphael_ring(device: &Device, ip_type: IpType) -> Result<Ring<'_>,
     let device_info = device.info()?;
     let ring = device.first_ring(ip_type)?;
     let ip = ring.info();
-    // The legacy version can say 10.0 for RDNA 2. Older kernels can omit discovery_version,
-    // so the PCI device and family also distinguish Raphael from other RDNA targets.
-    if device_info.device_id != RAPHAEL_DEVICE_ID
-        || device_info.family != RAPHAEL_FAMILY
-        || ip.major != 10
-        || (ip.discovery_version != 0 && ip.discovery_version != GFX1036_DISCOVERY)
-    {
+    // Every GFX10.3 APU (Raphael gfx1036, Van Gogh gfx1033) shares this ring IP. A legacy version
+    // can say 10.0, so discovery_version decides when the kernel reports it.
+    let gfx10_3 = if ip.discovery_version != 0 {
+        ip.discovery_version >> 16 == 10 && (ip.discovery_version >> 8) & 0xff == 3
+    } else {
+        ip.major == 10
+    };
+    if !gfx10_3 {
         return Err(format!(
-            "expected a Raphael GFX1036 device, got PCI ID {:#06x}, family {}, {ip_type:?} IP {}.{} ({:#x})",
+            "expected a GFX10.3 graphics ring, got PCI ID {:#06x}, family {}, {ip_type:?} IP {}.{} ({:#x})",
             device_info.device_id, device_info.family, ip.major, ip.minor, ip.discovery_version
         ));
     }

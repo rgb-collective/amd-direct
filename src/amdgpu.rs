@@ -158,6 +158,36 @@ pub struct DevInfo {
     pub wave_size: u32,
 }
 
+/// The render node to open: `AMD_DIRECT_RENDER_NODE` when set, otherwise the only DRM render node
+/// whose device vendor is AMD (0x1002). The NVIDIA card is never selected.
+pub fn default_render_node() -> Result<String, String> {
+    if let Ok(node) = std::env::var("AMD_DIRECT_RENDER_NODE") {
+        return Ok(node);
+    }
+    let entries = std::fs::read_dir("/sys/class/drm").map_err(|e| format!("/sys/class/drm: {e}"))?;
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("renderD") {
+            continue;
+        }
+        let vendor = std::fs::read_to_string(entry.path().join("device/vendor")).unwrap_or_default();
+        if vendor.trim() == "0x1002" {
+            found.push(name.into_owned());
+        }
+    }
+    found.sort();
+    match found.len() {
+        1 => Ok(format!("/dev/dri/{}", found[0])),
+        0 => Err("no AMD render node under /sys/class/drm; set AMD_DIRECT_RENDER_NODE".into()),
+        _ => Err(format!(
+            "several AMD render nodes ({}); set AMD_DIRECT_RENDER_NODE",
+            found.join(", ")
+        )),
+    }
+}
+
 pub struct Device {
     dev: DevH,
     _fd: OwnedFd,

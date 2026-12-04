@@ -18,7 +18,6 @@ use amd_direct::{amdgpu, isa, pm4, sources};
 use amdgpu::{DOMAIN_GTT, Device, Wait};
 use std::time::Duration;
 
-const RENDER_NODE: &str = "/dev/dri/by-path/pci-0000:6b:00.0-render";
 const TIMEOUT: Duration = Duration::from_secs(2);
 
 static FILL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fill.bin"));
@@ -32,20 +31,15 @@ fn game_running() -> bool {
 }
 
 fn open() -> Result<Device, String> {
-    // The render node of the AMD iGPU only; never the NVIDIA card.
-    let dev = Device::open(RENDER_NODE)?;
-    let info = dev.info()?;
-    if info.device_id != 0x164E {
-        return Err(format!("unexpected device id {:#x}", info.device_id));
-    }
-    Ok(dev)
+    // The AMD render node only; never the NVIDIA card.
+    Device::open(&amdgpu::default_render_node()?)
 }
 
 fn cmd_info() -> Result<(), String> {
     let dev = open()?;
     let i = dev.info()?;
     println!("device      {} (pci id {:#06x}, chip rev {}, external rev {:#x})", dev.name(), i.device_id, i.chip_rev, i.external_rev);
-    println!("family      {} (149 = AMDGPU_FAMILY_GC_10_3_6, Raphael, gfx1036)", i.family);
+    println!("family      {}", i.family);
     println!("shader      {} SE x {} SA, {} CUs active, wave size {}, max sclk {} MHz", i.num_se, i.sa_per_se, i.cu_active, i.wave_size, i.max_sclk_khz / 1000);
     println!("drm minor   {}", dev.drm_minor);
     Ok(())
