@@ -98,7 +98,7 @@ pub use ngg_world_mrt::{
     draw_ngg_world_mrt,
 };
 pub(crate) use ngg_world_mrt::{
-    ShaderPair as WorldShaderPair, check_gs7f03_arguments, check_gs93f3_arguments,
+    ShaderPair as WorldShaderPair, check_gs74df_arguments, check_gs7f03_arguments, check_gs93f3_arguments,
     check_gs8661_arguments, check_gs9302_arguments, draw_ordered_world,
 };
 pub use rectangle_fixture::ngg_rectangle_smoke;

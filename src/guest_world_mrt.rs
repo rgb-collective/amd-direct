@@ -702,6 +702,39 @@ fn prepare_impl(
             Some(checks.select_world_materials),
         )?;
         (WorldShaderPair::StandaloneDither, gs, ps)
+    } else if geometry.len() == 956 && pixel.len() == pixel::d450::SOURCE_DWORDS {
+        gfx::check_gs74df_arguments(
+            request.arguments[0],
+            request.gs_user_data[10],
+            request.arguments,
+        )?;
+        request.raster.validate_for_pair(WorldShaderPair::AceIndexedGs74df)?;
+        if request.gs_user_data[..12] != request.ps_user_data[..12] {
+            return Err("GS74DF/PSD450 requires shared shader user data".into());
+        }
+        let checks = checks.ok_or("GS74DF/PSD450 requires Radeon resource checks")?;
+        let gs = geometry::validate_geometry_74df(
+            geometry,
+            &request.gs_user_data,
+            request.arguments,
+            request.published_list.clone(),
+            |address, bytes| checked_read(pixel::ReadKind::Ordinary, address, bytes),
+            geometry::F7caChecks {
+                check_mesh: checks.check_f7ca_mesh,
+                select_group: checks.select_f7ca_group,
+                select_indexed_group: checks.select_f7ca_indexed_group,
+                select_indexed_token: checks.select_f7ca_indexed_token,
+                check_indexed_mesh: checks.check_f7ca_indexed_mesh,
+                select_row: &mut *checks.select_palette_row,
+            },
+        )?;
+        let ps = pixel::d450::validate_pixel(
+            pixel,
+            &request.ps_user_data,
+            &mut checked_read,
+            checks.select_world_materials,
+        )?;
+        (WorldShaderPair::AceIndexedGs74df, gs, ps)
     } else if geometry.len() == 964 && pixel.len() == pixel::fdc8::SOURCE_DWORDS {
         gfx::check_gs93f3_arguments(
             request.arguments[0],

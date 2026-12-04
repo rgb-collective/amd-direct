@@ -66,6 +66,25 @@ pub(in super::super) fn validate_geometry_93f3(
     validate_geometry(text, user, 1, published, read, checks, GeometryProgram::Gs93f3)
 }
 
+pub(in super::super) fn validate_geometry_74df(
+    text: &[u32],
+    user: &[u32; 32],
+    arguments: [u32; 4],
+    published: Option<Range<u64>>,
+    read: impl FnMut(u64, &mut [u8]) -> Result<(), String>,
+    checks: F7caChecks<'_>,
+) -> Result<GeometryPlan, String> {
+    let single_compact_word = published.as_ref().is_some_and(|range| {
+        range.start.is_multiple_of(4) && range.end.checked_sub(range.start) == Some(4)
+    });
+    // The two captured draws launch one GFX point with the original two-bit shift
+    // but only one active folded member. Each compact lane clamps to word zero.
+    if arguments != [1, 1, 0, 0] || user[10] & 0xf800_0000 != 0x5800_0000 || !single_compact_word {
+        return Err("GS74DF requires one retired folded item and its exact point arguments".into());
+    }
+    validate_geometry(text, user, 1, published, read, checks, GeometryProgram::Gs74df)
+}
+
 fn validate_geometry(
     text: &[u32],
     user: &[u32; 32],
@@ -77,7 +96,7 @@ fn validate_geometry(
 ) -> Result<GeometryPlan, String> {
     let selector = user[10];
     let grouped = selector != 0;
-    let uv_control = if matches!(program, GeometryProgram::Gs93f3) {
+    let uv_control = if matches!(program, GeometryProgram::Gs93f3 | GeometryProgram::Gs74df) {
         0x24
     } else {
         0x2c
@@ -159,6 +178,9 @@ fn validate_geometry(
     let mesh_bytes = mesh_view.extent.end - mesh_view.extent.start;
     let packed_root = address([user[8], user[9]]);
     let packed_bytes = (packed_root >> 44) << 4;
+    if program == GeometryProgram::Gs74df && (mesh_bytes != 0x80 || packed_bytes != 0x2c0) {
+        return Err("GS74DF mesh and packed extents differ from the verified single-cluster layout".into());
+    }
     if !(12..=MESH_BYTES_MAX).contains(&mesh_bytes)
         || !mesh_bytes.is_multiple_of(4)
         || !(128..=MAX_PACKED_BYTES).contains(&packed_bytes)

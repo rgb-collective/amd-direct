@@ -17,7 +17,7 @@ pub(super) use external::{
 };
 #[path = "geometry_f7ca.rs"]
 mod f7ca;
-pub(super) use f7ca::{F7caChecks, validate_geometry_93f3, validate_geometry_f7ca};
+pub(super) use f7ca::{F7caChecks, validate_geometry_74df, validate_geometry_93f3, validate_geometry_f7ca};
 #[path = "geometry_9302.rs"]
 mod gs9302;
 pub(super) use gs9302::validate_geometry_9302;
@@ -99,6 +99,7 @@ enum GeometryProgram {
     Gs3Ff2,
     GsF7ca,
     Gs93f3,
+    Gs74df,
     Gs9302,
     Gs6Dce,
     Gs7F03,
@@ -114,6 +115,7 @@ fn lower(text: &[u32], program: GeometryProgram) -> Result<Vec<u32>, String> {
     static NATIVE_7AAE: OnceLock<Result<Vec<u32>, String>> = OnceLock::new();
     static NATIVE_342B: OnceLock<Result<Vec<u32>, String>> = OnceLock::new();
     static NATIVE_3FF2: OnceLock<Result<Vec<u32>, String>> = OnceLock::new();
+    static NATIVE_74DF: OnceLock<Result<Vec<u32>, String>> = OnceLock::new();
     static NATIVE_93F3: OnceLock<Result<Vec<u32>, String>> = OnceLock::new();
     static NATIVE_F7CA: OnceLock<Result<Vec<u32>, String>> = OnceLock::new();
     static NATIVE_6DCE: OnceLock<Result<Vec<u32>, String>> = OnceLock::new();
@@ -124,7 +126,8 @@ fn lower(text: &[u32], program: GeometryProgram) -> Result<Vec<u32>, String> {
     static NATIVE_5A3D: OnceLock<Result<Vec<u32>, String>> = OnceLock::new();
     static NATIVE_BB19: OnceLock<Result<Vec<u32>, String>> = OnceLock::new();
     let debug_branch = match program {
-        GeometryProgram::GsF7ca | GeometryProgram::Gs93f3 | GeometryProgram::GsA57e => 0x418 / 4,
+        GeometryProgram::GsF7ca | GeometryProgram::Gs93f3 | GeometryProgram::Gs74df
+        | GeometryProgram::GsA57e => 0x418 / 4,
         GeometryProgram::Gs9302 | GeometryProgram::Gs6Dce => 0x348 / 4,
         GeometryProgram::Gs7F03 => 0x350 / 4,
         GeometryProgram::Gs8661 => 0x414 / 4,
@@ -214,6 +217,24 @@ fn lower(text: &[u32], program: GeometryProgram) -> Result<Vec<u32>, String> {
                 ],
                 (45, 95, 39, 0, 0),
                 &NATIVE_3FF2,
+            ),
+            GeometryProgram::Gs74df => (
+                956,
+                0xe70 / 4,
+                0x295,
+                [
+                    0xc4, 0xd5, 0x76, 0xcc, 0x1d, 0xa7, 0x68, 0x04, 0x89, 0xf6, 0x21, 0x1c, 0xfb,
+                    0x98, 0x7d, 0x82, 0x1c, 0xbc, 0x1b, 0x0c, 0x0f, 0x78, 0x2b, 0xfe, 0x64, 0x5c,
+                    0x21, 0xa8, 0xd8, 0x1e, 0x7b, 0x1c,
+                ],
+                1196,
+                [
+                    0xd9, 0x59, 0x33, 0x0a, 0x20, 0x33, 0xed, 0x8c, 0x6f, 0x0b, 0x3e, 0xcf, 0xfa,
+                    0x80, 0x67, 0x25, 0x11, 0xe3, 0x22, 0xa6, 0x43, 0x11, 0xbf, 0x5d, 0xa7, 0x28,
+                    0x38, 0x91, 0xb1, 0xbe, 0xbd, 0x02,
+                ],
+                (56, 92, 20, 0, 0),
+                &NATIVE_74DF,
             ),
             GeometryProgram::Gs93f3 => (
                 964,

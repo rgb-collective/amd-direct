@@ -77,6 +77,17 @@ pub(crate) fn check_gs93f3_arguments(
     Ok(())
 }
 
+pub(crate) fn check_gs74df_arguments(
+    point_count: u32,
+    selector: u32,
+    ordered_args: [u32; 4],
+) -> Result<(), String> {
+    if point_count != 1 || ordered_args != [1, 1, 0, 0] || selector & 0xf800_0000 != 0x5800_0000 {
+        return Err("GS74DF requires one ordered shift-two compact point".into());
+    }
+    Ok(())
+}
+
 fn check_a57e_arguments(
     point_count: u32,
     selector: u32,
@@ -103,6 +114,7 @@ pub(crate) enum ShaderPair {
     AceIndexedGsA209,
     IndirectGs53efB402,
     AceIndexedGs93f3,
+    AceIndexedGs74df,
     DirectLegacyPalette,
     DirectPalette,
     Indirect,
@@ -138,6 +150,7 @@ impl ShaderPair {
             Self::AceIndexedGsA209 => [125, 49],
             Self::IndirectGs53efB402 => [81, 49],
             Self::AceIndexedGs93f3 => [57, 39],
+            Self::AceIndexedGs74df => [56, 37],
             Self::DirectLegacyPalette => [64, 40],
             Self::DirectPalette => [57, 41],
             Self::Indirect => [36, 44],
@@ -333,6 +346,7 @@ impl WorldMrtRaster {
             ShaderPair::StandaloneGs175d => ("world GS175D", 0x13),
             ShaderPair::AceIndexedGsA209 => ("world GS A209", 0x13),
             ShaderPair::AceIndexedGs93f3 => ("world GS93F3", 0),
+            ShaderPair::AceIndexedGs74df => ("world GS74DF", 0),
             ShaderPair::IndirectTerrainOverlay => ("world terrain overlay", 0x41),
             ShaderPair::IndirectBb19Fe36 => ("GSBB19/PSFE36 world draw", 0x41),
             ShaderPair::IndirectC939 => ("C939 world draw", 0x41),
@@ -487,6 +501,9 @@ pub(crate) unsafe fn draw_ordered_world<const N: usize>(
         }
         ShaderPair::StandaloneGs8661 => {
             check_gs8661_arguments(draw.point_count, draw.gs_user_data[10], ordered_args)?;
+        }
+        ShaderPair::AceIndexedGs74df => {
+            check_gs74df_arguments(draw.point_count, draw.gs_user_data[10], ordered_args)?;
         }
         ShaderPair::AceIndexedGs93f3 => {
             check_gs93f3_arguments(draw.point_count, draw.gs_user_data[10], ordered_args)?;
@@ -666,7 +683,7 @@ fn emit_stages(stream: &mut Stream, pair: ShaderPair) {
         }
         ShaderPair::IndirectDecal => (&[1, 2, 3, 4, 5, 0x0308_0006, 0x407], 0xe, 0xb02),
         ShaderPair::IndirectDecalWave32 => (&[1, 2, 3, 4, 5, 6, 0x0308_0007, 0x408], 0x10, 0xb02),
-        ShaderPair::IndirectDither | ShaderPair::AceIndexedGs93f3 => {
+        ShaderPair::IndirectDither | ShaderPair::AceIndexedGs93f3 | ShaderPair::AceIndexedGs74df => {
             (&[0, 1, 2, 3, 0x0308_0004, 0x405], 0xa, 0x2b02)
         }
         ShaderPair::IndirectFrontFace => (five_inputs, 8, 0x1b02),
@@ -719,6 +736,7 @@ fn emit_stages(stream: &mut Stream, pair: ShaderPair) {
 fn emit_raster(stream: &mut Stream, raster: WorldMrtRaster, pair: ShaderPair) {
     let color_mask = pair.color_mask();
     let dither = matches!(pair, ShaderPair::DirectDither);
+    let gs74df = matches!(pair, ShaderPair::AceIndexedGs74df);
     stream.set_context(0x028030, &[0, EXTENT_PACKED]); // Screen scissor
     stream.set_context(0x028204, &[0x8000_0000, 0x3fff_3fff, 0xffff]); // Window scissor and clip rule
     stream.set_context(0x028234, &[0x002c_0050, color_mask, color_mask]);
@@ -730,7 +748,7 @@ fn emit_raster(stream: &mut Stream, raster: WorldMrtRaster, pair: ShaderPair) {
         0x02842c,
         &[
             0x0003_0030,
-            0x01ff_ff00 | reference,
+            if gs74df { 0x017f_8000 } else { 0x01ff_ff00 | reference },
             0x0100_0000 | reference,
         ],
     );
@@ -762,6 +780,7 @@ fn emit_raster(stream: &mut Stream, raster: WorldMrtRaster, pair: ShaderPair) {
         | ShaderPair::StandaloneGs7f03
         | ShaderPair::StandaloneGs8661
         | ShaderPair::AceIndexedGs93f3
+        | ShaderPair::AceIndexedGs74df
         | ShaderPair::StandaloneGs6dce
         | ShaderPair::StandaloneGs175d
         | ShaderPair::AceIndexedGsA209
@@ -769,7 +788,8 @@ fn emit_raster(stream: &mut Stream, raster: WorldMrtRaster, pair: ShaderPair) {
         | ShaderPair::StandaloneGsA57e => 0x70,
         _ => 0x10,
     };
-    stream.set_context(0x028800, &[0x0070_0767, 0, 0x00cc_0010, db_shader]);
+    let depth_control = if gs74df { 0x0020_0267 } else { 0x0070_0767 };
+    stream.set_context(0x028800, &[depth_control, 0, 0x00cc_0010, db_shader]);
     let cull = if pair.is_c94d()
         || matches!(
             pair,
@@ -1236,6 +1256,42 @@ mod tests {
                 "{packet:x?}"
             );
         }
+    }
+
+    #[test]
+    fn gs74df_packets_preserve_folded_draw_stencil_and_depth_state() {
+        let pair = ShaderPair::AceIndexedGs74df;
+        let raster = WorldMrtRaster {
+            stencil_reference: 0,
+            sample_masks: [u32::MAX; 2],
+        };
+        let mut stream = encode_world(
+            0x1000,
+            0x2000,
+            &[1; 12],
+            &[2; 12],
+            fixture_colors::<5>(),
+            pair,
+            raster,
+        )
+        .unwrap();
+        for packet in [
+            &[0xc002_7600, 0x8a, 0x022c_000d, 0x0009_0018][..],
+            &[0xc004_7600, 8, 0x20, 0, 0x022c_0009, 0x18],
+            &[0xc006_6900, 0x191, 0, 1, 2, 3, 0x0308_0004, 0x405],
+            &[0xc001_6900, 0x1b1, 0xa],
+            &[0xc002_6900, 0x1b3, 0x2b02, 0x2b02],
+            &[0xc001_6900, 0x1b6, 6],
+            &[0xc003_6900, 0x10b, 0x0003_0030, 0x017f_8000, 0x0100_0000],
+            &[0xc004_6900, 0x200, 0x0020_0267, 0, 0x00cc_0010, 0x70],
+        ] {
+            assert!(stream.dw.windows(packet.len()).any(|words| words == packet), "{packet:x?}");
+        }
+        finish_draw(&mut stream, 1, pair);
+        assert!(stream.dw.ends_with(&[0xc001_2d00, 1, 2, 0xc000_4600, 0x2c]));
+        assert!(check_gs74df_arguments(1, 0x58ab_4521, [1, 1, 0, 0]).is_ok());
+        assert!(check_gs74df_arguments(1, 0x38ab_4521, [1, 1, 0, 0]).is_err());
+        assert!(check_gs74df_arguments(2, 0x58ab_4521, [2, 1, 0, 0]).is_err());
     }
 
     #[test]
