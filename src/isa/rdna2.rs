@@ -12,6 +12,8 @@
 //! - 128-bit and 96-bit accesses to shader-local memory become 64-bit and 32-bit accesses.
 //! - Flat accesses get their address moved from the PS5's scratch and shader-local memory windows
 //!   to the ones the Linux driver sets up.
+//! - With `Quirks::spread_local_memory`, every access to shader-local memory goes to the first
+//!   half of a 128-byte row, away from the words a hot gfx1036 returns wrongly.
 //! Positions change when MADs split, so layout.rs re-targets branches and PC-relative addresses.
 
 use super::layout::{Target, is_branch, lay_out};
@@ -25,7 +27,13 @@ use sampler::{MeshSamplerProof, checked_sample_a_sites};
 const V_ADD_F32_E64: u32 = 0x103;
 const V_MUL_F32_E64: u32 = 0x108;
 const V_MIN_U32_E64: u32 = 0x113;
+const V_ASHRREV_I32_E64: u32 = 0x118;
+const V_AND_B32_E64: u32 = 0x11b;
+const V_ADD_NC_U32_E64: u32 = 0x125;
 const V_LSHRREV_B32_E64: u32 = 0x116;
+const V_LSHLREV_B32_E64: u32 = 0x11a;
+const V_MBCNT_LO_U32_B32: u32 = 0x365;
+const V_MBCNT_HI_U32_B32: u32 = 0x366;
 const V_XOR_B32_E64: u32 = 0x11d;
 const V_SUB_NC_U32_E64: u32 = 0x126;
 const V_MUL_LO_U32: u32 = 0x169;
@@ -67,6 +75,20 @@ pub struct Lowered {
     pub image_sample_adjustments: usize,
     /// Dword offsets of the branch islands inserted for out-of-reach branches.
     pub islands: Vec<usize>,
+    /// The program's shader-local memory was spread over twice the bytes (see
+    /// `Quirks::spread_local_memory`), so it needs twice the size the guest asked for.
+    pub local_memory_spread: bool,
+}
+
+/// What the GPU a program is lowered for needs beyond the instruction set.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Quirks {
+    /// Keep guest programs to the first 64 bytes of every 128-byte row of shader-local memory.
+    /// On a gfx1036 whose CPU cores run hot, words 29 and 30 of a row come back with flipped
+    /// bits from any kind of access (the `lds_atomic_adds` and `lds_memory` probes in
+    /// `direct.rs` show it), which silently breaks counting and sorting programs. Byte `a` of
+    /// the guest's memory goes to `a + (a & !63)`.
+    pub spread_local_memory: bool,
 }
 
 /// A VOP3 instruction from its parts: `abs`/`neg` are 3-bit per-source masks.
@@ -310,6 +332,114 @@ fn split_local_access(inst: &Inst) -> Option<[Inst; 2]> {
     Some(if read && (address == first || address == first + 1) { [high, low] } else { [low, high] })
 }
 
+/// The instructions that leave the spread address of guest shader-local byte `source + offset`
+/// in `out` (`source` is an operand code). `scratch` is a second spare VGPR, used when there is
+/// an offset to add first.
+fn spread_address(source: u32, offset: u32, out: u32, scratch: u32) -> Vec<Inst> {
+    const ROW_HALF: u32 = !63;
+    if offset == 0 {
+        return vec![
+            vop3(V_AND_B32_E64, out, [source, SRC_LITERAL, 0], 0, 0, 0, 0, Some(ROW_HALF)),
+            vop3(V_ADD_NC_U32_E64, out, [256 + out, source, 0], 0, 0, 0, 0, None),
+        ];
+    }
+    vec![
+        vop3(V_ADD_NC_U32_E64, out, [source, SRC_LITERAL, 0], 0, 0, 0, 0, Some(offset)),
+        vop3(V_AND_B32_E64, scratch, [256 + out, SRC_LITERAL, 0], 0, 0, 0, 0, Some(ROW_HALF)),
+        vop3(V_ADD_NC_U32_E64, out, [256 + out, 256 + scratch, 0], 0, 0, 0, 0, None),
+    ]
+}
+
+/// An access to shader-local memory moved to where `Quirks::spread_local_memory` keeps the
+/// guest's bytes, with its address built in the three spare VGPRs from `tmp` on. `Ok(None)` is
+/// an instruction that touches no shader-local memory. Wide accesses are taken as aligned to
+/// their size, as compilers lay them out, so that their bytes stay in one half row.
+fn spread_local_access(inst: &Inst, tmp: u32) -> Result<Option<Vec<Inst>>, String> {
+    const DS_NOP: u16 = 0x14;
+    const DS_SWIZZLE_B32: u16 = 0x35;
+    const DS_BPERMUTE_B32: u16 = 0xb3;
+    if inst.format != Format::Ds || inst.get("gds") != 0 || matches!(inst.op, DS_NOP | DS_SWIZZLE_B32 | DS_BPERMUTE_B32) {
+        return Ok(None);
+    }
+    let source = 256 + inst.get("addr");
+    let single = |op: u16, address: u32, offset: u32, field: &str, register: u32| {
+        let mut part = inst.clone();
+        part.op = op;
+        part.set("op", u32::from(op));
+        part.set("addr", address);
+        part.set("offset0", offset);
+        part.set("offset1", 0);
+        part.set(field, register);
+        part
+    };
+    // Accesses with two addresses, as (single access, unit of the offsets, register step, read).
+    let two = match inst.op {
+        0x0e => Some((0x0du16, 4, 1, false)),
+        0x0f => Some((0x0d, 256, 1, false)),
+        0x37 => Some((0x36, 4, 1, true)),
+        0x38 => Some((0x36, 256, 1, true)),
+        0x4e => Some((0x4d, 8, 2, false)),
+        0x4f => Some((0x4d, 512, 2, false)),
+        0x77 => Some((0x76, 8, 2, true)),
+        0x78 => Some((0x76, 512, 2, true)),
+        0x2e | 0x2f | 0x6e | 0x6f => return Err(format!("shader-local access {:#x} cannot be spread", inst.op)),
+        _ => None,
+    };
+    // Accesses whose address is the offset plus the low half of M0 plus four times the thread's
+    // place in its wave (the `lds_addtid` probe in `direct.rs` shows that this is what the
+    // hardware adds up): the same sum, built in a register, serves a plain access.
+    const DS_WRITE_ADDTID_B32: u16 = 0xb0;
+    const DS_READ_ADDTID_B32: u16 = 0xb1;
+    if matches!(inst.op, DS_WRITE_ADDTID_B32 | DS_READ_ADDTID_B32) {
+        const ALL_LANES: u32 = 193;
+        const ZERO: u32 = 128;
+        const TWO: u32 = 130;
+        const M0: u32 = 124;
+        let (place, base) = (tmp, tmp + 1);
+        let mut out = vec![
+            vop3(V_MBCNT_LO_U32_B32, place, [ALL_LANES, ZERO, 0], 0, 0, 0, 0, None),
+            vop3(V_MBCNT_HI_U32_B32, place, [ALL_LANES, 256 + place, 0], 0, 0, 0, 0, None),
+            vop3(V_LSHLREV_B32_E64, place, [TWO, 256 + place, 0], 0, 0, 0, 0, None),
+            vop3(V_AND_B32_E64, base, [M0, SRC_LITERAL, 0], 0, 0, 0, 0, Some(0xffff)),
+            vop3(V_ADD_NC_U32_E64, place, [256 + place, 256 + base, 0], 0, 0, 0, 0, None),
+        ];
+        out.extend(spread_address(256 + place, inst.get("offset0") | inst.get("offset1") << 8, place, base));
+        out.push(if inst.op == DS_WRITE_ADDTID_B32 {
+            single(0x0d, place, 0, "data0", inst.get("data0"))
+        } else {
+            single(0x36, place, 0, "vdst", inst.get("vdst"))
+        });
+        return Ok(Some(out));
+    }
+    if let Some((op, unit, step, read)) = two {
+        // Both addresses first: a read may overwrite the register they come from.
+        let mut out = spread_address(source, inst.get("offset0") * unit, tmp, tmp + 2);
+        out.extend(spread_address(source, inst.get("offset1") * unit, tmp + 1, tmp + 2));
+        if read {
+            let first = inst.get("vdst");
+            out.push(single(op, tmp, 0, "vdst", first));
+            out.push(single(op, tmp + 1, 0, "vdst", first + step));
+        } else {
+            out.push(single(op, tmp, 0, "data0", inst.get("data0")));
+            out.push(single(op, tmp + 1, 0, "data0", inst.get("data1")));
+        }
+        return Ok(Some(out));
+    }
+    let mut out = spread_address(source, inst.get("offset0") | inst.get("offset1") << 8, tmp, tmp + 1);
+    let mut moved = inst.clone();
+    moved.set("addr", tmp);
+    moved.set("offset0", 0);
+    moved.set("offset1", 0);
+    match paired_local_access(&moved) {
+        Some(paired) => out.push(paired),
+        None => match split_local_access(&moved) {
+            Some(parts) => out.extend(parts),
+            None => out.push(moved),
+        },
+    }
+    Ok(Some(out))
+}
+
 /// A flat access with its address moved between memory windows. A flat address whose high dword
 /// is 0x7000_0000 names the wave's scratch on the PS5 and one whose high dword is 0x8000_0000
 /// names shader-local memory. The Linux driver puts those windows at 0x1000_0000 and 0x2000_0000
@@ -317,7 +447,7 @@ fn split_local_access(inst: &Inst) -> Option<[Inst; 2]> {
 /// GPU (the `flat_windows` probe in `direct.rs` shows both). The address is rebuilt in the two
 /// spare VGPRs from `tmp` on: its high dword less 0x6000_0000 when it is in either PS5 window,
 /// which no address of guest memory is, and unchanged otherwise.
-fn windowed_flat_access(inst: &Inst, tmp: u32) -> Option<[Inst; 6]> {
+fn windowed_flat_access(inst: &Inst, tmp: u32, quirks: Quirks) -> Option<Vec<Inst>> {
     if inst.format != Format::Flat || inst.get("seg") != 0 {
         return None;
     }
@@ -325,15 +455,33 @@ fn windowed_flat_access(inst: &Inst, tmp: u32) -> Option<[Inst; 6]> {
     let (new_low, new_high) = (tmp, tmp + 1);
     let mut access = inst.clone();
     access.set("addr", new_low);
-    Some([
+    let mut out = Vec::new();
+    if quirks.spread_local_memory {
+        // The low dword of an address in the shader-local window moves as `spread_address`
+        // moves it, with the instruction's own offset counted in: a mask of the row bits that
+        // is zero for every other address, then the low dword plus its masked self.
+        out.push(vop3(V_ASHRREV_I32_E64, new_high, [128 + 31, high, 0], 0, 0, 0, 0, None));
+        out.push(vop3(V_AND_B32_E64, new_high, [256 + new_high, SRC_LITERAL, 0], 0, 0, 0, 0, Some(!63)));
+        match inst.get("offset") {
+            0 => out.push(vop3(V_AND_B32_E64, new_low, [low, 256 + new_high, 0], 0, 0, 0, 0, None)),
+            offset => {
+                out.push(vop3(V_ADD_NC_U32_E64, new_low, [low, SRC_LITERAL, 0], 0, 0, 0, 0, Some(offset)));
+                out.push(vop3(V_AND_B32_E64, new_low, [256 + new_low, 256 + new_high, 0], 0, 0, 0, 0, None));
+            }
+        }
+        out.push(vop3(V_ADD_NC_U32_E64, new_low, [256 + new_low, low, 0], 0, 0, 0, 0, None));
+    } else {
+        out.push(vop3(V_MOV_B32_E64, new_low, [low, 0, 0], 0, 0, 0, 0, None));
+    }
+    out.extend([
         // 0 for memory, 1 or 2 for the windows.
         vop3(V_LSHRREV_B32_E64, new_high, [128 + 30, high, 0], 0, 0, 0, 0, None),
         vop3(V_MIN_U32_E64, new_high, [128 + 1, 256 + new_high, 0], 0, 0, 0, 0, None),
         vop3(V_MUL_LO_U32, new_high, [256 + new_high, SRC_LITERAL, 0], 0, 0, 0, 0, Some(0x6000_0000)),
         vop3(V_SUB_NC_U32_E64, new_high, [high, 256 + new_high, 0], 0, 0, 0, 0, None),
-        vop3(V_MOV_B32_E64, new_low, [low, 0, 0], 0, 0, 0, 0, None),
         access,
-    ])
+    ]);
+    Some(out)
 }
 
 /// Lowers one PS5 program (the raw code blob, including any data after s_endpgm).
@@ -376,7 +524,12 @@ pub(crate) fn lower_gs9302(code: &[u32]) -> Result<Lowered, String> {
 /// without a sampler proof and scalar-source SDWA negations use the general XOR form, so the
 /// result is not audited against a captured sampler table.
 pub fn lower_permissive(code: &[u32]) -> Result<Lowered, String> {
-    lower_inner(code, None, true, true)
+    lower_inner(code, None, true, true, Quirks::default())
+}
+
+/// `lower_permissive` for a GPU with the given quirks.
+pub fn lower_permissive_for(code: &[u32], quirks: Quirks) -> Result<Lowered, String> {
+    lower_inner(code, None, true, true, quirks)
 }
 
 fn lower_with_sampler_proof(
@@ -384,7 +537,7 @@ fn lower_with_sampler_proof(
     proof: Option<&MeshSamplerProof>,
     gs9302: bool,
 ) -> Result<Lowered, String> {
-    lower_inner(code, proof, gs9302, false)
+    lower_inner(code, proof, gs9302, false, Quirks::default())
 }
 
 fn lower_inner(
@@ -392,6 +545,7 @@ fn lower_inner(
     proof: Option<&MeshSamplerProof>,
     gs9302: bool,
     permissive: bool,
+    quirks: Quirks,
 ) -> Result<Lowered, String> {
     let (insts, complete) = program_insts(code);
     if !complete {
@@ -410,14 +564,22 @@ fn lower_inner(
     let mut pieces: Vec<Vec<u32>> = Vec::with_capacity(insts.len());
     let mut mads = 0;
     let mut windowed = 0;
+    let mut spread = 0;
+    let spreading = permissive && quirks.spread_local_memory;
     for (_, i) in &insts {
         let mut w = Vec::new();
+        if let Some(sequence) = if spreading { spread_local_access(i, tmp)? } else { None } {
+            spread += 1;
+            sequence.iter().for_each(|p| p.encode(&mut w));
+            pieces.push(w);
+            continue;
+        }
         match lower_mad(i, tmp)? {
             Some(pair) => {
                 mads += 1;
                 pair.iter().for_each(|p| p.encode(&mut w));
             }
-            None => match permissive.then(|| windowed_flat_access(i, tmp)).flatten() {
+            None => match permissive.then(|| windowed_flat_access(i, tmp, quirks)).flatten() {
                 Some(sequence) => {
                     windowed += 1;
                     sequence.iter().for_each(|p| p.encode(&mut w));
@@ -435,8 +597,15 @@ fn lower_inner(
         }
         pieces.push(w);
     }
-    // A split multiply-add takes one spare VGPR and a moved flat address two.
-    let spare = if windowed > 0 { 2 } else { u32::from(mads > 0) };
+    // A split multiply-add takes one spare VGPR, a moved flat address two and a spread
+    // shader-local address up to three.
+    let spare = if spread > 0 {
+        3
+    } else if windowed > 0 {
+        2
+    } else {
+        u32::from(mads > 0)
+    };
     if tmp + spare > 256 {
         return Err("no spare VGPR".into());
     }
@@ -450,6 +619,8 @@ fn lower_inner(
         pc_relocs: l.pc_relocs,
         image_sample_adjustments,
         islands: l.islands,
+        // A flat access may reach shader-local memory too, and then moves the same way.
+        local_memory_spread: spreading && (spread > 0 || windowed > 0),
     })
 }
 
@@ -611,15 +782,43 @@ mod tests {
         assert_eq!(
             permissive(&[0xdc70_0000, 0x007d_0304, END]),
             [
+                0xd581_0006, 0x0000_0104, // v_mov_b32 v6, v4
                 0xd516_0007, 0x0002_0a9e, // v_lshrrev_b32 v7, 30, v5
                 0xd513_0007, 0x0002_0e81, // v_min_u32 v7, 1, v7
                 0xd569_0007, 0x0001_ff07, 0x6000_0000, // v_mul_lo_u32 v7, v7, 0x60000000
                 0xd526_0007, 0x0002_0f05, // v_sub_nc_u32 v7, v5, v7
-                0xd581_0006, 0x0000_0104, // v_mov_b32 v6, v4
                 0xdc70_0000, 0x007d_0306, // flat_store_dword v[6:7], v3
             ]
         );
         assert_eq!(lower_permissive(&[0xdc70_0000, 0x007d_0304, END]).unwrap().vgprs, 8);
+    }
+
+    #[test]
+    fn spreads_local_memory_over_half_rows() {
+        let spread = |code: &[u32]| {
+            let lowered = lower_permissive_for(code, Quirks { spread_local_memory: true }).unwrap();
+            assert!(lowered.local_memory_spread);
+            let end = lowered.code.iter().position(|&w| w == END).unwrap();
+            (lowered.vgprs, lowered.code[..end].to_vec())
+        };
+        // ds_read_b32 v5, v5: v_and_b32 v6, v5, 0xffffffc0; v_add_nc_u32 v6, v6, v5; ds_read_b32 v5, v6.
+        assert_eq!(spread(&[0xd8d8_0000, 0x0500_0005, END]), (9, vec![0xd51b_0006, 0x0001_ff05, 0xffff_ffc0, 0xd525_0006, 0x0002_0b06, 0xd8d8_0000, 0x0500_0006]));
+        // ds_add_rtn_u32 v1, v4, v1 offset:1024: v_add_nc_u32 v5, v4, 0x400; v_and_b32 v6, v5, 0xffffffc0;
+        // v_add_nc_u32 v5, v5, v6; ds_add_rtn_u32 v1, v5, v1.
+        assert_eq!(spread(&[0xd880_0400, 0x0100_0104, END]), (8, vec![0xd525_0005, 0x0001_ff04, 0x0000_0400, 0xd51b_0006, 0x0001_ff05, 0xffff_ffc0, 0xd525_0005, 0x0002_0d05, 0xd880_0000, 0x0100_0105]));
+        // ds_read_b128 v[9:12], v9 offset:1040 ends in ds_read2_b64 v[9:12], v13 offset1:1.
+        assert_eq!(spread(&[0xdbfc_0410, 0x0900_0009, END]), (16, vec![0xd525_000d, 0x0001_ff09, 0x0000_0410, 0xd51b_000e, 0x0001_ff0d, 0xffff_ffc0, 0xd525_000d, 0x0002_1d0d, 0xd9dc_0100, 0x0900_000d]));
+        // ds_read2_b32 v[10:11], v7 offset0:1 offset1:2 builds both addresses, then reads each.
+        assert_eq!(spread(&[0xd8dc_0201, 0x0a00_0007, END]), (15, vec![0xd525_000c, 0x0001_ff07, 0x0000_0004, 0xd51b_000e, 0x0001_ff0c, 0xffff_ffc0, 0xd525_000c, 0x0002_1d0c, 0xd525_000d, 0x0001_ff07, 0x0000_0008, 0xd51b_000e, 0x0001_ff0d, 0xffff_ffc0, 0xd525_000d, 0x0002_1d0d, 0xd8d8_0000, 0x0a00_000c, 0xd8d8_0000, 0x0b00_000d]));
+        // flat_store_dword v[4:5], v3: the low dword moves only in the shader-local window.
+        assert_eq!(spread(&[0xdc70_0000, 0x007d_0304, END]), (8, vec![0xd518_0007, 0x0002_0a9f, 0xd51b_0007, 0x0001_ff07, 0xffff_ffc0, 0xd51b_0006, 0x0002_0f04, 0xd525_0006, 0x0002_0906, 0xd516_0007, 0x0002_0a9e, 0xd513_0007, 0x0002_0e81, 0xd569_0007, 0x0001_ff07, 0x6000_0000, 0xd526_0007, 0x0002_0f05, 0xdc70_0000, 0x007d_0306]));
+        // ds_write_addtid_b32 v3 offset:16 becomes a plain write at offset + M0's low half + four
+        // times the thread's place in its wave.
+        assert_eq!(spread(&[0xdac0_0010, 0x0000_0300, END]), (7, vec![0xd765_0004, 0x0001_00c1, 0xd766_0004, 0x0002_08c1, 0xd51a_0004, 0x0002_0882, 0xd51b_0005, 0x0001_fe7c, 0x0000_ffff, 0xd525_0004, 0x0002_0b04, 0xd525_0004, 0x0001_ff04, 0x0000_0010, 0xd51b_0005, 0x0001_ff04, 0xffff_ffc0, 0xd525_0004, 0x0002_0b04, 0xd834_0000, 0x0000_0304]));
+        // ds_bpermute_b32 v1, v2, v3 touches no memory and stays as it is.
+        let lowered = lower_permissive_for(&[0xdacc_0000, 0x0100_0302, END], Quirks { spread_local_memory: true }).unwrap();
+        assert_eq!(&lowered.code[..2], &[0xdacc_0000, 0x0100_0302]);
+        assert!(!lowered.local_memory_spread);
     }
 
     #[test]

@@ -9,7 +9,7 @@
 //! (`flush`). Nothing here inspects what a shader reads: selection stays on the GPU.
 
 use crate::isa::rdna2;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{c_int, c_ulong, c_void};
 use std::fs::OpenOptions;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -260,6 +260,8 @@ pub struct Stats {
 struct Lowered {
     va: u64,
     vgprs: u32,
+    /// The program's shader-local memory takes twice the bytes the guest asked for.
+    local_memory_spread: bool,
 }
 
 /// What launches cost on this GPU, learned as they run, so that work is cut into submissions the
@@ -326,6 +328,11 @@ pub struct Direct {
     /// The compute units that run programs with shader-local memory (`NEO_DIRECT_LDS_CUS`, a
     /// hexadecimal mask). A unit whose local memory is unreliable is left out of it.
     lds_cus: u32,
+    /// Compute programs keep to the reliable half of each row of shader-local memory (see
+    /// `rdna2::Quirks::spread_local_memory`); `NEO_DIRECT_LDS_SPREAD=0` turns it off.
+    spread_local_memory: bool,
+    /// Programs reported as using too much shader-local memory to spread.
+    unspread: HashSet<u64>,
     pace: Pace,
     /// The programs bound for draws, by stage register, as one key for `pace`.
     bound: BTreeMap<u32, u64>,
@@ -602,6 +609,8 @@ impl Direct {
                 .ok()
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(512),
+            spread_local_memory: std::env::var("NEO_DIRECT_LDS_SPREAD").map_or(true, |value| value != "0"),
+            unspread: HashSet::new(),
             lds_cus: std::env::var("NEO_DIRECT_LDS_CUS")
                 .ok()
                 .and_then(|value| u32::from_str_radix(value.trim_start_matches("0x"), 16).ok())
@@ -1019,11 +1028,17 @@ impl Direct {
     }
 
     fn program(&mut self, program: &Program<'_>) -> Result<(u64, u32), String> {
+        self.program_for(program, rdna2::Quirks::default()).map(|(va, vgprs, _)| (va, vgprs))
+    }
+
+    /// The lowered program's address and VGPR count, and whether its shader-local memory was
+    /// spread. A program is lowered once, for the quirks of its first use.
+    fn program_for(&mut self, program: &Program<'_>, quirks: rdna2::Quirks) -> Result<(u64, u32, bool), String> {
         let key = (program.guest_va, program.hash);
         if !self.shaders.contains_key(&key) {
-            let lowered = rdna2::lower_permissive(program.code).and_then(|lowered| {
+            let lowered = rdna2::lower_permissive_for(program.code, quirks).and_then(|lowered| {
                 let va = self.place_code(&lowered.code)?;
-                Ok(Lowered { va, vgprs: lowered.vgprs })
+                Ok(Lowered { va, vgprs: lowered.vgprs, local_memory_spread: lowered.local_memory_spread })
             });
             if let Err(error) = &lowered {
                 eprintln!(
@@ -1037,7 +1052,7 @@ impl Direct {
             self.shaders.insert(key, lowered);
         }
         match &self.shaders[&key] {
-            Ok(lowered) => Ok((lowered.va, lowered.vgprs)),
+            Ok(lowered) => Ok((lowered.va, lowered.vgprs, lowered.local_memory_spread)),
             Err(error) => Err(format!("program {:016x}: {error}", program.hash)),
         }
     }
@@ -1387,7 +1402,19 @@ impl Direct {
     }
 
     pub fn dispatch(&mut self, dispatch: &Dispatch<'_>) -> Result<(), String> {
-        let (va, vgprs) = self.program(&dispatch.program)?;
+        // Shader-local memory is counted in units of 512 bytes, and a workgroup can have 32 KiB.
+        const LOCAL_UNITS: u32 = 64;
+        let local_units = dispatch.rsrc2 >> 15 & 0x1ff;
+        let quirks = rdna2::Quirks { spread_local_memory: self.spread_local_memory && local_units * 2 <= LOCAL_UNITS };
+        if self.spread_local_memory && !quirks.spread_local_memory && self.unspread.insert(dispatch.program.hash) {
+            eprintln!(
+                "direct: program {:016x} uses {} bytes of shader-local memory, too much to keep off the unreliable words",
+                dispatch.program.hash,
+                local_units * 512
+            );
+        }
+        let (va, vgprs, spread) = self.program_for(&dispatch.program, quirks)?;
+        let rsrc2 = if spread { dispatch.rsrc2 & !(0x1ff << 15) | (local_units * 2) << 15 } else { dispatch.rsrc2 };
         let alone = match dispatch.launch {
             ComputeLaunch::Direct { counts, initiator } => {
                 let mut threads = counts.iter().map(|&count| f64::from(count)).product::<f64>();
@@ -1414,9 +1441,9 @@ impl Direct {
             SH_COMPUTE_PGM_RSRC1,
             with_vgprs(dispatch.rsrc1, vgprs, dispatch.program.wave32),
         );
-        self.set(BANK_SH, SH_COMPUTE_PGM_RSRC1 + 1, dispatch.rsrc2);
+        self.set(BANK_SH, SH_COMPUTE_PGM_RSRC1 + 1, rsrc2);
         // A program with shader-local memory (LDS_SIZE) runs on the compute units trusted with it.
-        let local = dispatch.rsrc2 >> 15 & 0x1ff != 0;
+        let local = local_units != 0;
         self.set(BANK_SH, SH_COMPUTE_STATIC_THREAD_MGMT_SE0, if local { self.lds_cus } else { u32::MAX });
         for reg in dispatch.user {
             if reg.offset < 16 {
@@ -1995,6 +2022,120 @@ mod tests {
         }
     }
 
+    /// Hardware probe: every atomic add to shader-local memory must arrive. Prints how many words
+    /// ended with a wrong count, by the word's place in a 128-byte row:
+    /// `cargo test --lib direct::tests::lds_atomic_adds -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn lds_atomic_adds_all_arrive() {
+        static PROBE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lds_atomic_probe.bin"));
+        let code: Vec<u32> = PROBE.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        let node = crate::amdgpu::default_render_node().unwrap();
+        let mut direct = Direct::open(&node).unwrap();
+        const BASE: u64 = 0x20_0000_0000;
+        const SIZE: u64 = 4 << 20;
+        let mapped = unsafe { mmap(BASE as *mut c_void, SIZE as usize, 3, 0x2 | 0x20 | 0x100000, -1, 0) };
+        assert_eq!(mapped as u64, BASE, "fixed guest mapping");
+        let words = unsafe { std::slice::from_raw_parts_mut(BASE as *mut u32, (SIZE / 4) as usize) };
+        words[0x400..0x400 + code.len()].copy_from_slice(&code);
+        let output = BASE + 0x10000;
+        unsafe { direct.sync_memory(&[(BASE, SIZE)]).unwrap() };
+        let number = |name: &str, default: u32| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+        let (repeats, rounds, threads) = (number("NEO_DIRECT_REPEAT", 50), number("NEO_DIRECT_ROUNDS", 16), number("NEO_DIRECT_THREADS", 1024));
+        const GROUPS: u32 = 64;
+        for (shift, step) in [(0u32, 1u32), (0, 33), (2, 1), (4, 33), (6, 1), (10, 1)] {
+            let mut expected = vec![0u32; 1024];
+            for t in 0..threads {
+                for round in 0..rounds {
+                    expected[(((t >> shift) + round * step) % 1024) as usize] += 1;
+                }
+            }
+            let mut wrong = [0u32; 32];
+            let mut samples = String::new();
+            for _ in 0..repeats {
+                let user: Vec<Reg> = [output as u32, (output >> 32) as u32, rounds, step, shift].iter().enumerate().map(|(offset, &value)| Reg { offset: offset as u32, value }).collect();
+                words[0x4000..0x4000 + (GROUPS * 1024) as usize].fill(0xdead_beef);
+                direct
+                    .dispatch(&Dispatch {
+                        program: Program { pgm_lo: SH_COMPUTE_PGM_LO, guest_va: BASE + 0x1000, hash: 79, code: &code, wave32: false },
+                        rsrc1: 0x402c_0087,
+                        rsrc2: (5 << 1) | (1 << 7) | (8 << 15),
+                        threads: [threads, 1, 1],
+                        start: [0; 3],
+                        user: &user,
+                        launch: ComputeLaunch::Direct { counts: [GROUPS, 1, 1], initiator: 0x41 },
+                    })
+                    .unwrap();
+                direct.flush().unwrap();
+                for g in 0..GROUPS {
+                    for t in 0..threads.min(1024) {
+                        let got = words[0x4000 + (g * 1024 + t) as usize];
+                        if got != expected[t as usize] {
+                            wrong[(t % 32) as usize] += 1;
+                            if samples.len() < 200 {
+                                samples += &format!(" word {t}: {got} for {}", expected[t as usize]);
+                            }
+                        }
+                    }
+                }
+            }
+            println!("{threads} threads, shift {shift}, step {step}: wrong words by place in a row {wrong:?};{samples}");
+        }
+    }
+
+    /// Hardware probe: the accesses to shader-local memory that add the thread's place in its
+    /// wave must go to offset + the low half of M0 + 4 * place, natively and as rebuilt for
+    /// `Quirks::spread_local_memory` (run with and without `NEO_DIRECT_LDS_SPREAD=0`):
+    /// `cargo test --lib direct::tests::lds_addtid -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn lds_addtid_accesses_land() {
+        static PROBE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lds_addtid_probe.bin"));
+        let code: Vec<u32> = PROBE.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        let node = crate::amdgpu::default_render_node().unwrap();
+        let mut direct = Direct::open(&node).unwrap();
+        const BASE: u64 = 0x20_0000_0000;
+        const SIZE: u64 = 4 << 20;
+        let mapped = unsafe { mmap(BASE as *mut c_void, SIZE as usize, 3, 0x2 | 0x20 | 0x100000, -1, 0) };
+        assert_eq!(mapped as u64, BASE, "fixed guest mapping");
+        let words = unsafe { std::slice::from_raw_parts_mut(BASE as *mut u32, (SIZE / 4) as usize) };
+        words[0x400..0x400 + code.len()].copy_from_slice(&code);
+        let output = BASE + 0x10000;
+        unsafe { direct.sync_memory(&[(BASE, SIZE)]).unwrap() };
+        // The high half of M0 must not count.
+        const M0: u32 = 0x0003_0040;
+        let user: Vec<Reg> = [output as u32, (output >> 32) as u32, M0].iter().enumerate().map(|(offset, &value)| Reg { offset: offset as u32, value }).collect();
+        words[0x4000..0x4000 + 1088].fill(0xdead_beef);
+        direct
+            .dispatch(&Dispatch {
+                program: Program { pgm_lo: SH_COMPUTE_PGM_LO, guest_va: BASE + 0x1000, hash: 80, code: &code, wave32: false },
+                rsrc1: 0x402c_0087,
+                rsrc2: (3 << 1) | (8 << 15),
+                threads: [64, 1, 1],
+                start: [0; 3],
+                user: &user,
+                launch: ComputeLaunch::Direct { counts: [1, 1, 1], initiator: 0x41 },
+            })
+            .unwrap();
+        direct.flush().unwrap();
+        let first = ((M0 & 0xffff) + 0x20) / 4;
+        let mut wrong = String::new();
+        for word in 0..1024u32 {
+            let expected = if (first..first + 64).contains(&word) { 0x1000 + word - first } else { u32::MAX };
+            let got = words[0x4000 + word as usize];
+            if got != expected && wrong.len() < 400 {
+                wrong += &format!(" word {word}: {got:#x} for {expected:#x};");
+            }
+        }
+        for thread in 0..64u32 {
+            let got = words[0x4000 + 1024 + thread as usize];
+            if got != 0x1000 + thread && wrong.len() < 800 {
+                wrong += &format!(" thread {thread} read {got:#x};");
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong}");
+    }
+
     /// Hardware probe: shader-local memory must return what was written to it. Prints, for each
     /// record position within a 128-byte row and each of its four dwords, how many reads came
     /// back wrong: `cargo test --lib direct::tests::lds_memory -- --ignored --nocapture`.
@@ -2255,6 +2396,197 @@ mod tests {
             }
             println!("{report}");
         }
+    }
+
+    /// Runs the guest's radix sort for large record sets from dumped programs
+    /// (`NEO_DIRECT_RADIX=<directory with program-<hash>.bin>`, `NEO_DIRECT_RADIX_SET=<clear>,<count>,<prefix>,<scatter>`
+    /// as hashes) over records a guest run left behind (`NEO_DIRECT_KEYS`), and checks the result:
+    /// `cargo test --lib direct::tests::guest_radix -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn guest_radix_sort_orders_records() {
+        let Ok(dir) = std::env::var("NEO_DIRECT_RADIX") else {
+            println!("NEO_DIRECT_RADIX is not set");
+            return;
+        };
+        let set = std::env::var("NEO_DIRECT_RADIX_SET").unwrap_or_else(|_| "4e11eb71ba9bf478,21f90973eed7c571,b696f772790d801c,6e001b22877e7fed".into());
+        let codes: Vec<Vec<u32>> = set
+            .split(',')
+            .map(|hash| std::fs::read(format!("{dir}/program-{hash}.bin")).unwrap().chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect())
+            .collect();
+        let number = |name: &str| std::env::var(name).ok().and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+        // Threads of a group in the count and scatter stages, and their resource words.
+        let threads = number("NEO_DIRECT_THREADS").unwrap_or(1024);
+        let count_rsrc = [number("NEO_DIRECT_COUNT_RSRC1").unwrap_or(0x402c_0081), number("NEO_DIRECT_COUNT_RSRC2").unwrap_or(0x0008_0092)];
+        let scatter_rsrc = [number("NEO_DIRECT_SCATTER_RSRC1").unwrap_or(0x402c_0086), number("NEO_DIRECT_SCATTER_RSRC2").unwrap_or(0x0009_0012)];
+        let repeats = number("NEO_DIRECT_REPEAT").unwrap_or(1);
+        let each = std::env::var("NEO_DIRECT_EACH").is_ok();
+        let node = crate::amdgpu::default_render_node().unwrap();
+        let mut direct = Direct::open(&node).unwrap();
+        const BASE: u64 = 0x20_0000_0000;
+        const SIZE: u64 = 32 << 20;
+        let mapped = unsafe { mmap(BASE as *mut c_void, SIZE as usize, 3, 0x2 | 0x20 | 0x100000, -1, 0) };
+        assert_eq!(mapped as u64, BASE, "fixed guest mapping");
+        let words = unsafe { std::slice::from_raw_parts_mut(BASE as *mut u32, (SIZE / 4) as usize) };
+        const CODE: u64 = 0x1000;
+        const HEADER: u64 = 0x20000;
+        const SCRATCH: u64 = 0x100000;
+        const A: u64 = 0x800000;
+        const B: u64 = 0x1000000;
+        let mut code_at = Vec::new();
+        let mut at_word = (CODE / 4) as usize;
+        for code in &codes {
+            code_at.push(BASE + at_word as u64 * 4);
+            words[at_word..at_word + code.len()].copy_from_slice(code);
+            at_word = (at_word + code.len() + 63) & !63;
+        }
+        assert!(at_word as u64 * 4 <= HEADER);
+        unsafe { direct.sync_memory(&[(BASE, SIZE)]).unwrap() };
+        let at = |offset: u64| (BASE + offset) as u32;
+        let high = (BASE >> 32) as u32;
+        let records: Vec<u32> = match std::env::var("NEO_DIRECT_KEYS") {
+            Ok(path) => std::fs::read(path).unwrap()[256..].chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect(),
+            Err(_) => {
+                let mut seed = 0x1234_5678u32;
+                let mut next = || {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    seed
+                };
+                (0..79304u32).flat_map(|i| [next(), next() & 0x3fff_ffff, i, 0]).collect()
+            }
+        };
+        // Every record gets its place in the input as its payload, so that each one is distinct.
+        let records: Vec<u32> = records.chunks_exact(4).enumerate().flat_map(|(i, r)| [r[0], r[1], i as u32, 0]).collect();
+        let n = (records.len() / 4) as u32;
+        let per_block = threads * 2;
+        let blocks = n.div_ceil(per_block);
+        // The guest's sort header: the digit table and the pass counters as buffers, the per-block
+        // table's address, then the digit table and the counters themselves.
+        let table = HEADER + 0x28;
+        let counters = table + 0x800 * 4;
+        let header = [at(table), high | 4 << 16, 0x800, 0x5204, at(counters), high | 4 << 16, 16, 0x5204, at(SCRATCH), high];
+        let mut expected: Vec<[u32; 4]> = records.chunks_exact(4).map(|r| [r[0], r[1], r[2], r[3]]).collect();
+        expected.sort_by_key(|r| (r[1], r[0]));
+        let mut failed = 0;
+        for round in 0..repeats {
+            words[(HEADER / 4) as usize..(HEADER / 4) as usize + header.len()].copy_from_slice(&header);
+            words[(counters / 4) as usize..(counters / 4) as usize + 16].fill(0);
+            words[(A / 4) as usize..(A / 4) as usize + records.len()].copy_from_slice(&records);
+            let mut launch = |index: usize, rsrc: [u32; 2], threads: u32, groups: u32, initiator: u32, user: &[u32]| {
+                let user: Vec<Reg> = user.iter().enumerate().map(|(offset, &value)| Reg { offset: offset as u32, value }).collect();
+                direct
+                    .dispatch(&Dispatch {
+                        program: Program { pgm_lo: SH_COMPUTE_PGM_LO, guest_va: code_at[index], hash: 0x7ad1_0000 + index as u64, code: &codes[index], wave32: false },
+                        rsrc1: rsrc[0],
+                        rsrc2: rsrc[1],
+                        threads: [threads, 1, 1],
+                        start: [0; 3],
+                        user: &user,
+                        launch: ComputeLaunch::Direct { counts: [groups, 1, 1], initiator },
+                    })
+                    .unwrap();
+                if each {
+                    direct.flush().unwrap();
+                } else {
+                    direct.barrier().unwrap();
+                }
+            };
+            launch(0, [0x402c_0041, 0x92], 64, 2048, 0x61, &[at(table), high | 4 << 16, 0x800, 0x5204, 0, 0, 0, 0, 1, 0x10, 0x40, 2]);
+            let stage = |source: u64, target: u64, pass: u32| {
+                [at(HEADER), high, at(source), high, at(target), high, n, blocks, pass << 28 | 0x0800_0000 | per_block, 0, 0x40, 2]
+            };
+            launch(1, count_rsrc, threads, blocks, 0x41, &stage(A, B, 0));
+            let mut counts = vec![0u32; 0x800];
+            for record in records.chunks_exact(4) {
+                let key = u64::from(record[1]) << 32 | u64::from(record[0]);
+                for pass in 0..8 {
+                    counts[pass * 256 + (key >> (pass * 8)) as usize % 256] += 1;
+                }
+            }
+            let check = |what: &str, want: &[u32], got: &[u32]| {
+                if !each {
+                    return;
+                }
+                let wrong: Vec<String> = (0..0x800)
+                    .filter(|&i| got[i] != want[i])
+                    .map(|i| format!("pass {} digit {:#x}: {} for {}", i / 256, i % 256, got[i], want[i]))
+                    .collect();
+                if !wrong.is_empty() {
+                    println!("  round {round} {what}: {} wrong: {}", wrong.len(), wrong[..wrong.len().min(6)].join("; "));
+                }
+            };
+            check("counts", &counts, &words[(table / 4) as usize..(table / 4) as usize + 0x800]);
+            if each {
+                // The later stages start from correct counts.
+                words[(table / 4) as usize..(table / 4) as usize + 0x800].copy_from_slice(&counts);
+            }
+            launch(2, [0x402c_0042, 0x8084], 256, 8, 0x41, &stage(A, B, 0));
+            let mut starts = vec![0u32; 0x800];
+            for pass in 0..8 {
+                let mut sum = 0;
+                for digit in 0..256 {
+                    starts[pass * 256 + digit] = sum;
+                    sum += counts[pass * 256 + digit];
+                }
+            }
+            check("starts", &starts, &words[(table / 4) as usize..(table / 4) as usize + 0x800]);
+            if each {
+                words[(table / 4) as usize..(table / 4) as usize + 0x800].copy_from_slice(&starts);
+            }
+            for pass in 0..8u32 {
+                let (source, target) = if pass % 2 == 0 { (A, B) } else { (B, A) };
+                launch(3, scatter_rsrc, threads, blocks, 0x41, &stage(source, target, pass));
+                if !each {
+                    continue;
+                }
+                // Each pass against a stable partition of its input by its digit.
+                let records = |at: u64| -> Vec<[u32; 4]> {
+                    words[(at / 4) as usize..(at / 4) as usize + n as usize * 4].chunks_exact(4).map(|r| [r[0], r[1], r[2], r[3]]).collect()
+                };
+                let (input, output) = (records(source), records(target));
+                let digit = |r: &[u32; 4]| ((u64::from(r[1]) << 32 | u64::from(r[0])) >> (pass * 8)) as usize & 0xff;
+                let mut order: Vec<usize> = (0..n as usize).collect();
+                order.sort_by_key(|&i| digit(&input[i]));
+                let mut shown = 0;
+                let mut wrong = 0;
+                for (slot, &from) in order.iter().enumerate() {
+                    if output[slot] == input[from] {
+                        continue;
+                    }
+                    wrong += 1;
+                    if shown < 12 {
+                        shown += 1;
+                        let went = output.iter().position(|r| *r == input[from]);
+                        let holds = input.iter().position(|r| *r == output[slot]);
+                        println!(
+                            "  round {round} pass {pass}: slot {slot} lacks record {from} (block {} thread {} half {} digit {:#x}), which went to {went:?}; the slot holds input record {holds:?}",
+                            from as u32 / per_block, from as u32 % per_block % threads, from as u32 % per_block / threads, digit(&input[from])
+                        );
+                    }
+                }
+                if wrong != 0 {
+                    println!("  round {round} pass {pass}: {wrong} slots wrong");
+                    // Later passes start from what a correct pass leaves.
+                    for (slot, &from) in order.iter().enumerate() {
+                        words[(target / 4) as usize + slot * 4..(target / 4) as usize + slot * 4 + 4].copy_from_slice(&input[from]);
+                    }
+                }
+            }
+            direct.flush().unwrap();
+            let out: Vec<[u32; 4]> = words[(A / 4) as usize..(A / 4) as usize + records.len()].chunks_exact(4).map(|r| [r[0], r[1], r[2], r[3]]).collect();
+            let wrong = out.iter().zip(expected.iter()).filter(|(a, b)| a != b).count();
+            let order = (1..out.len()).filter(|&i| (out[i - 1][1], out[i - 1][0]) > (out[i][1], out[i][0])).count();
+            let mut present = out.clone();
+            present.sort_unstable();
+            present.dedup();
+            if wrong != 0 || repeats == 1 {
+                println!("round {round}: {n} records in {blocks} blocks: {wrong} not where a stable sort puts them, {order} order violations, {} distinct records", present.len());
+            }
+            failed += u32::from(wrong != 0);
+        }
+        println!("{failed} of {repeats} sorts wrong");
     }
 
     /// Runs a dumped guest bitonic-sort program (`NEO_DIRECT_BITONIC=<program-01c4....bin>`) with the
