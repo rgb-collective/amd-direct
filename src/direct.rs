@@ -12,7 +12,7 @@ use crate::isa::rdna2;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_int, c_ulong, c_void};
 use std::fs::OpenOptions;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr::null_mut;
 use std::time::{Duration, Instant};
 
@@ -87,6 +87,14 @@ struct GemClose {
     pad: u32,
 }
 
+#[repr(C)]
+struct UdmabufCreate {
+    memfd: u32,
+    flags: u32,
+    offset: u64,
+    size: u64,
+}
+
 unsafe extern "C" {
     fn amdgpu_device_initialize2(
         fd: c_int,
@@ -135,6 +143,7 @@ unsafe extern "C" {
     fn amdgpu_cs_query_fence_status(f: *mut CsFence, timeout_ns: u64, flags: u64, expired: *mut u32) -> c_int;
     fn drmCommandWriteRead(fd: c_int, index: c_ulong, data: *mut c_void, size: c_ulong) -> c_int;
     fn drmIoctl(fd: c_int, request: c_ulong, arg: *mut c_void) -> c_int;
+    fn drmPrimeFDToHandle(fd: c_int, prime_fd: c_int, handle: *mut u32) -> c_int;
 }
 
 const PAGE: u64 = 4096;
@@ -158,6 +167,9 @@ pub const GUEST_LO: u64 = 0x8_0000_0000;
 pub const GUEST_HI: u64 = 0x1000_0000_0000;
 /// Guest ranges are wrapped in pieces of at most this size, cut at multiples of it.
 const CHUNK: u64 = 256 << 20;
+const UDMABUF_CREATE: c_ulong = 0x4018_7542;
+/// The kernel's default size limit for one buffer made from a memory file.
+const BACKING_CHUNK: u64 = 64 << 20;
 const IB_DWORDS: usize = 1 << 19;
 const HEAP_BYTES: u64 = 64 << 20;
 const FENCE_MARKER: u32 = 0xd1ec_7f1e;
@@ -241,11 +253,27 @@ pub struct Stats {
     pub guest_bytes: u64,
     pub guest_buffers: u64,
     pub gpu_ns: u64,
+    pub backing_bytes: u64,
+    pub backing_buffers: u64,
 }
 
 struct Lowered {
     va: u64,
     vgprs: u32,
+}
+
+/// The memory file behind the guest's shared memory, given to the GPU as buffers of its own:
+/// the GPU then follows the guest's views of the file without pinning host mappings at each
+/// submission, and whatever the host does to those mappings cannot fail a submission.
+struct Backing {
+    memfd: c_int,
+    size: u64,
+    inode: u64,
+    maker: std::fs::File,
+    /// Imported buffers by chunk index.
+    chunks: BTreeMap<u64, u32>,
+    /// Views now mapped for the GPU: guest address to (size, chunk index, offset in the chunk).
+    mapped: BTreeMap<u64, (u64, u64, u64)>,
 }
 
 pub struct Direct {
@@ -254,6 +282,7 @@ pub struct Direct {
     _file: OwnedFd,
     ctx: CtxH,
     guest: BTreeMap<u64, (u64, u32)>,
+    backing: Option<Backing>,
     follow_host: bool,
     sync_seq: u32,
     synced_at: usize,
@@ -516,6 +545,7 @@ impl Direct {
             _file: file,
             ctx,
             guest: BTreeMap::new(),
+            backing: None,
             follow_host: false,
             sync_seq: 0,
             synced_at: 0,
@@ -573,13 +603,17 @@ impl Direct {
     }
 
     fn gem_va(&self, handle: u32, operation: u32, flags: u64, va: u64, size: u64) -> Result<(), String> {
+        self.gem_va_at(handle, operation, flags, va, size, 0)
+    }
+
+    fn gem_va_at(&self, handle: u32, operation: u32, flags: u64, va: u64, size: u64, offset: u64) -> Result<(), String> {
         let mut args = GemVa {
             handle,
             _pad: 0,
             operation,
             flags: flags as u32,
             va_address: va,
-            offset_in_bo: 0,
+            offset_in_bo: offset,
             map_size: size,
         };
         check(
@@ -676,19 +710,146 @@ impl Direct {
         self.guard = Some((hold, release));
     }
 
-    /// Wraps every writable host mapping inside the guest window.
+    /// Gives the GPU the memory file behind the guest's shared memory. Views of that file inside
+    /// the guest window are then mapped from buffers made of the file itself, whatever access the
+    /// host has to them; only other writable host mappings are still wrapped where they lie.
+    pub fn set_backing(&mut self, memfd: c_int, size: u64) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt;
+        if size == 0 || size % PAGE != 0 {
+            return Err(format!("a memory file of {size:#x} bytes cannot back guest memory"));
+        }
+        let inode = std::fs::metadata(format!("/proc/self/fd/{memfd}"))
+            .map_err(|e| format!("guest memory file: {e}"))?
+            .ino();
+        let maker = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/udmabuf")
+            .map_err(|e| format!("/dev/udmabuf: {e}"))?;
+        let mut backing = Backing { memfd, size, inode, maker, chunks: BTreeMap::new(), mapped: BTreeMap::new() };
+        // One buffer now shows whether the kernel accepts this file at all.
+        let probe = Self::import_chunk(self.fd, &backing, 0)?;
+        backing.chunks.insert(0, probe);
+        self.backing = Some(backing);
+        Ok(())
+    }
+
+    /// Makes one chunk of the memory file a buffer of this device.
+    fn import_chunk(fd: c_int, backing: &Backing, index: u64) -> Result<u32, String> {
+        let offset = index * BACKING_CHUNK;
+        let mut create = UdmabufCreate {
+            memfd: backing.memfd as u32,
+            flags: 1, // close on exec
+            offset,
+            size: BACKING_CHUNK.min(backing.size - offset),
+        };
+        let buffer = unsafe { drmIoctl(backing.maker.as_raw_fd(), UDMABUF_CREATE, (&raw mut create).cast()) };
+        if buffer < 0 {
+            return Err(format!(
+                "a buffer of the guest memory file at {offset:#x} was refused: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let buffer = unsafe { OwnedFd::from_raw_fd(buffer) };
+        let mut handle = 0;
+        check(
+            unsafe { drmPrimeFDToHandle(fd, buffer.as_raw_fd(), &mut handle) },
+            "guest memory file import",
+        )?;
+        Ok(handle)
+    }
+
+    /// Unmaps the views of the memory file that are gone or changed, and returns the wanted ones
+    /// split at chunk boundaries.
+    fn drop_stale_views(&mut self, views: &[(u64, u64, u64)]) -> Result<BTreeMap<u64, (u64, u64, u64)>, String> {
+        let mut wanted = BTreeMap::new();
+        let Some(backing) = self.backing.as_ref() else { return Ok(wanted) };
+        for &(start, size, offset) in views {
+            if offset % PAGE != 0 || offset + size > backing.size {
+                continue;
+            }
+            let mut done = 0;
+            while done < size {
+                let at = offset + done;
+                let chunk = at / BACKING_CHUNK;
+                let within = at % BACKING_CHUNK;
+                let bytes = (size - done).min(BACKING_CHUNK - within);
+                wanted.insert(start + done, (bytes, chunk, within));
+                done += bytes;
+            }
+        }
+        let stale: Vec<(u64, u64)> = backing
+            .mapped
+            .iter()
+            .filter(|&(va, view)| wanted.get(va) != Some(view))
+            .map(|(&va, &(size, _, _))| (va, size))
+            .collect();
+        for (va, size) in stale {
+            self.gem_va(0, VA_OP_REPLACE, VM_PRT, va, size)?;
+            self.backing.as_mut().unwrap().mapped.remove(&va);
+        }
+        Ok(wanted)
+    }
+
+    fn map_views(&mut self, wanted: BTreeMap<u64, (u64, u64, u64)>) -> Result<(), String> {
+        for (va, view) in wanted {
+            let backing = self.backing.as_ref().unwrap();
+            if backing.mapped.contains_key(&va) {
+                continue;
+            }
+            let (size, chunk, within) = view;
+            let handle = match backing.chunks.get(&chunk) {
+                Some(&handle) => handle,
+                None => {
+                    let handle = Self::import_chunk(self.fd, backing, chunk)?;
+                    self.backing.as_mut().unwrap().chunks.insert(chunk, handle);
+                    handle
+                }
+            };
+            self.gem_va_at(handle, VA_OP_REPLACE, VM_RWX, va, size, within)
+                .map_err(|error| format!("{error} for the view at {va:#x}+{size:#x}"))?;
+            self.backing.as_mut().unwrap().mapped.insert(va, view);
+        }
+        let backing = self.backing.as_ref().unwrap();
+        self.stats.backing_buffers = backing.chunks.len() as u64;
+        self.stats.backing_bytes = backing.mapped.values().map(|&(size, _, _)| size).sum();
+        Ok(())
+    }
+
+    /// Makes the host's mappings inside the guest window the GPU's: views of the guest memory
+    /// file through buffers of the file, every other writable mapping wrapped where it lies.
     ///
     /// # Safety
     /// Those mappings must stay guest memory that the GPU may read and write.
     pub unsafe fn sync_host_memory(&mut self) -> Result<(), String> {
         let maps = std::fs::read_to_string("/proc/self/maps").map_err(|e| format!("/proc/self/maps: {e}"))?;
+        let inode = self.backing.as_ref().map(|backing| backing.inode);
         let mut ranges: Vec<(u64, u64)> = Vec::new();
+        let mut views: Vec<(u64, u64, u64)> = Vec::new();
         for line in maps.lines() {
-            let mut fields = line.split(' ');
-            let (Some(span), Some(access)) = (fields.next(), fields.next()) else { continue };
+            let mut fields = line.split_ascii_whitespace();
+            let (Some(span), Some(access), Some(offset), Some(_device), Some(node)) =
+                (fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
             let Some((lo, hi)) = span.split_once('-') else { continue };
             let (Ok(lo), Ok(hi)) = (u64::from_str_radix(lo, 16), u64::from_str_radix(hi, 16)) else { continue };
-            if !access.starts_with("rw") || lo < GUEST_LO || hi > GUEST_HI {
+            if lo < GUEST_LO || hi > GUEST_HI {
+                continue;
+            }
+            if inode.is_some()
+                && node.parse::<u64>().ok() == inode
+                && fields.next().is_some_and(|path| path.starts_with("/memfd:"))
+            {
+                let Ok(offset) = u64::from_str_radix(offset, 16) else { continue };
+                match views.last_mut() {
+                    Some((start, size, first)) if *start + *size == lo && *first + *size == offset => *size += hi - lo,
+                    _ => views.push((lo, hi - lo, offset)),
+                }
+                continue;
+            }
+            if !access.starts_with("rw") {
                 continue;
             }
             match ranges.last_mut() {
@@ -698,12 +859,19 @@ impl Direct {
         }
         // Pinning allocates whatever the host has not touched yet: refuse a window that could not
         // fit in memory rather than exhaust the machine.
-        let bytes: u64 = ranges.iter().map(|&(_, size)| size).sum();
+        let bytes: u64 = ranges.iter().map(|&(_, size)| size).sum::<u64>()
+            + self.backing.as_ref().map_or(0, |backing| backing.chunks.len() as u64 * BACKING_CHUNK);
         let limit = std::env::var("NEO_DIRECT_MAX_GUEST_GIB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(20) << 30;
         if bytes > limit {
-            return Err(format!("{} MiB of writable guest memory exceeds the {} MiB limit", bytes >> 20, limit >> 20));
+            return Err(format!("{} MiB of guest memory for the GPU exceeds the {} MiB limit", bytes >> 20, limit >> 20));
         }
-        unsafe { self.sync_memory(&ranges) }
+        // A range that changed hands between the two kinds is unmapped by its old owner first.
+        let wanted = self.drop_stale_views(&views)?;
+        unsafe { self.sync_memory(&ranges)? };
+        if self.backing.is_some() {
+            self.map_views(wanted)?;
+        }
+        Ok(())
     }
 
     /// Wraps host memory for the GPU. `validate` makes the kernel pin it once now, which fails
@@ -1276,6 +1444,9 @@ impl Direct {
             entries.extend(self.own.iter().map(|bo| BoListEntry { bo_handle: bo.kms, bo_priority: 0 }));
             entries.extend(self.heap.iter().map(|(bo, _)| BoListEntry { bo_handle: bo.kms, bo_priority: 0 }));
             entries.extend(self.guest.values().map(|&(_, handle)| BoListEntry { bo_handle: handle, bo_priority: 0 }));
+            if let Some(backing) = &self.backing {
+                entries.extend(backing.chunks.values().map(|&handle| BoListEntry { bo_handle: handle, bo_priority: 0 }));
+            }
             buffers = entries.len();
             let mut list = 0;
             if let Err(error) = check(
@@ -1448,6 +1619,73 @@ mod tests {
 
     unsafe extern "C" {
         fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
+        fn memfd_create(name: *const std::ffi::c_char, flags: u32) -> c_int;
+        fn ftruncate(fd: c_int, length: i64) -> c_int;
+        fn fcntl(fd: c_int, cmd: c_int, arg: c_int) -> c_int;
+        fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
+    }
+
+    /// Needs the idle iGPU: `cargo test --lib direct::tests::backing -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn backing_file_views_run_at_guest_addresses() {
+        let node = crate::amdgpu::default_render_node().unwrap();
+        let mut direct = Direct::open(&node).unwrap();
+        direct.trace = true;
+        const FILE: u64 = 192 << 20;
+        const BASE: u64 = 0x30_0000_0000;
+        const VIEW: u64 = 8 << 20;
+        // The view starts 2 MiB below the file's second chunk and so spans two buffers.
+        const OFFSET: u64 = (64 << 20) - (2 << 20);
+        let memfd = unsafe { memfd_create(c"DirectBackingTest".as_ptr(), 2) }; // allow sealing
+        assert!(memfd >= 0);
+        assert_eq!(unsafe { ftruncate(memfd, FILE as i64) }, 0);
+        assert_eq!(unsafe { fcntl(memfd, 1033, 2) }, 0, "F_ADD_SEALS F_SEAL_SHRINK");
+        // A whole-file alias the test reads results through, as the emulator has one.
+        let alias = unsafe { mmap(null_mut(), FILE as usize, 3, 0x1, memfd, 0) };
+        assert_ne!(alias as isize, -1);
+        let view = unsafe { mmap(BASE as *mut c_void, VIEW as usize, 3, 0x1 | 0x100000, memfd, OFFSET as i64) };
+        assert_eq!(view as u64, BASE, "fixed guest view");
+        let words = unsafe { std::slice::from_raw_parts_mut((alias as u64 + OFFSET) as *mut u32, (VIEW / 4) as usize) };
+        // Program in the first chunk, output in the second.
+        words[0x400..0x400 + FILL_SHADER.len()].copy_from_slice(FILL_SHADER);
+        let output = BASE + (3 << 20);
+        direct.set_backing(memfd, FILE).unwrap();
+        direct.follow_host_memory();
+        // The GPU keeps its view when the host loses access to its own.
+        assert_eq!(unsafe { mprotect(BASE as *mut c_void, VIEW as usize, 0) }, 0);
+        let user = [
+            Reg { offset: 0, value: output as u32 },
+            Reg { offset: 1, value: (output >> 32) as u32 },
+        ];
+        direct
+            .dispatch(&Dispatch {
+                program: Program {
+                    pgm_lo: SH_COMPUTE_PGM_LO,
+                    guest_va: BASE + 0x1000,
+                    hash: 1,
+                    code: FILL_SHADER,
+                    wave32: false,
+                },
+                rsrc1: crate::guest_compute::FILL_RSRC1,
+                rsrc2: crate::guest_compute::FILL_RSRC2,
+                threads: [64, 1, 1],
+                start: [0; 3],
+                user: &user,
+                launch: ComputeLaunch::Direct { counts: [4, 1, 1], initiator: crate::guest_compute::FILL_INITIATOR },
+            })
+            .unwrap();
+        direct.flush().unwrap();
+        let out = &words[(3 << 20) / 4..(3 << 20) / 4 + 256];
+        for (i, &value) in out.iter().enumerate() {
+            assert_eq!(value, 3 * i as u32 + 7, "output {i}");
+        }
+        // Ordered writes cross the chunk boundary.
+        let edge = BASE + (2 << 20) - 4;
+        direct.write_words(edge, &[0x1111_2222, 0x3333_4444]).unwrap();
+        direct.flush().unwrap();
+        assert_eq!(&words[(2 << 20) / 4 - 1..(2 << 20) / 4 + 1], &[0x1111_2222, 0x3333_4444]);
+        println!("direct backing: {:?}", direct.stats);
     }
 
     /// Needs the idle iGPU: `cargo test --lib direct::tests::fill -- --ignored --nocapture`.
@@ -1509,7 +1747,7 @@ mod tests {
             words[0x8000 + i] = 0x1000_0000 + i as u32;
         }
         let mut rows = vec![0u32; 100 * 16];
-        direct.read_surface(BASE + 0x20000, 100, 16, 0, &mut rows).unwrap();
+        direct.read_surface(BASE + 0x20000, 100, 16, 0, None, &mut rows).unwrap();
         for y in 0..16 {
             for x in 0..100 {
                 assert_eq!(rows[y * 100 + x], 0x1000_0000 + (y * 128 + x) as u32, "element {x},{y}");
