@@ -1259,6 +1259,38 @@ impl Direct {
         }
     }
 
+    /// The guest cleared its context registers, or put back a set it had saved: they return to
+    /// the cleared state and then take `values`, as (offset, value). The other banks keep theirs.
+    pub fn reset_context(&mut self, values: &[(u32, u32)]) -> Result<(), String> {
+        self.shadow[BANK_CONTEXT].clear();
+        if self.stream.is_empty() {
+            // The next submission starts from the cleared state and replays these.
+            for &(offset, value) in values {
+                if offset != CX_DB_RMI_L2_CACHE_CONTROL && offset != CX_CB_RMI_GL2_CACHE_CONTROL {
+                    self.shadow[BANK_CONTEXT].insert(offset, value);
+                }
+            }
+            return Ok(());
+        }
+        let sticky: usize = self.sticky.values().map(Vec::len).sum();
+        self.room((values.len() + HOST_DEFAULTS.len()) * 3 + sticky + 8)?;
+        self.emitted[BANK_CONTEXT].clear();
+        self.raw(&[0xc000_1200, 0]); // CLEAR_STATE
+        for &(bank, offset, value) in HOST_DEFAULTS {
+            if bank == BANK_CONTEXT {
+                self.emit(bank, offset, value);
+            }
+        }
+        for &(offset, value) in values {
+            self.set(BANK_CONTEXT, offset, value);
+        }
+        let packets: Vec<Vec<u32>> = self.sticky.values().cloned().collect();
+        for packet in packets {
+            self.raw(&packet);
+        }
+        Ok(())
+    }
+
     /// Orders everything emitted so far before what follows: outstanding shaders finish, color
     /// and depth pixels and their metadata are written out to memory, and every cache level is
     /// invalidated. The command processor waits for that before it goes on, as a reader of a
