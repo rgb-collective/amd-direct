@@ -262,6 +262,20 @@ struct Lowered {
     vgprs: u32,
 }
 
+/// What launches cost on this GPU, learned as they run, so that work is cut into submissions the
+/// kernel does not take for a hang (it resets the GPU when one runs longer than its limit).
+#[derive(Default)]
+struct Pace {
+    /// Nanoseconds per unit of work by program: a unit is a thread for a dispatch with known
+    /// counts and a launch for everything else.
+    rates: HashMap<u64, f64>,
+    /// Launches in the submission being built, as (program, units).
+    launches: Vec<(u64, f64)>,
+    /// What they are expected to take.
+    estimate_ns: f64,
+    target_ns: f64,
+}
+
 /// The memory file behind the guest's shared memory, given to the GPU as buffers of its own:
 /// the GPU then follows the guest's views of the file without pinning host mappings at each
 /// submission, and whatever the host does to those mappings cannot fail a submission.
@@ -285,8 +299,13 @@ pub struct Direct {
     backing: Option<Backing>,
     follow_host: bool,
     sync_seq: u32,
-    synced_at: usize,
+    /// Whether anything was launched since the last `sync`.
+    unsynced: bool,
     guard: Option<(unsafe extern "C" fn() -> bool, unsafe extern "C" fn())>,
+    /// Reads a count that moves when the host's mappings change, and the count they were last
+    /// read at.
+    epoch: Option<unsafe extern "C" fn() -> u64>,
+    synced_epoch: Option<u64>,
     own: Vec<OwnBo>,
     ib: OwnBo,
     marker: OwnBo,
@@ -304,6 +323,12 @@ pub struct Direct {
     reader: Option<(u64, usize, usize)>,
     launched_at_flush: u64,
     launch_limit: u64,
+    /// The compute units that run programs with shader-local memory (`NEO_DIRECT_LDS_CUS`, a
+    /// hexadecimal mask). A unit whose local memory is unreliable is left out of it.
+    lds_cus: u32,
+    pace: Pace,
+    /// The programs bound for draws, by stage register, as one key for `pace`.
+    bound: BTreeMap<u32, u64>,
     /// Start of the register packet that may still be extended, with its bank and first offset.
     run: Option<(usize, usize, u32)>,
     pub stats: Stats,
@@ -548,8 +573,10 @@ impl Direct {
             backing: None,
             follow_host: false,
             sync_seq: 0,
-            synced_at: 0,
+            unsynced: false,
             guard: None,
+            epoch: None,
+            synced_epoch: None,
             own: Vec::new(),
             ib: OwnBo { va: 0, size: 0, cpu: null_mut(), kms: 0 },
             marker: OwnBo { va: 0, size: 0, cpu: null_mut(), kms: 0 },
@@ -562,10 +589,24 @@ impl Direct {
             sticky: BTreeMap::new(),
             reader: None,
             launched_at_flush: 0,
+            pace: Pace {
+                target_ns: std::env::var("NEO_DIRECT_SUBMIT_MS")
+                    .ok()
+                    .and_then(|value| value.parse::<f64>().ok())
+                    .unwrap_or(300.0)
+                    * 1e6,
+                ..Default::default()
+            },
+            bound: BTreeMap::new(),
             launch_limit: std::env::var("NEO_DIRECT_LAUNCHES_PER_SUBMIT")
                 .ok()
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(512),
+            lds_cus: std::env::var("NEO_DIRECT_LDS_CUS")
+                .ok()
+                .and_then(|value| u32::from_str_radix(value.trim_start_matches("0x"), 16).ok())
+                .filter(|&mask| mask != 0)
+                .unwrap_or(u32::MAX),
             run: None,
             stats: Stats::default(),
             trace: std::env::var_os("NEO_DIRECT_TRACE").is_some(),
@@ -874,6 +915,13 @@ impl Direct {
         Ok(())
     }
 
+    /// `epoch` returns a count that moves after every change to the host's mappings. With it the
+    /// mappings are read again only when the count has moved.
+    pub fn set_memory_epoch(&mut self, epoch: unsafe extern "C" fn() -> u64) {
+        self.epoch = Some(epoch);
+        self.synced_epoch = None;
+    }
+
     /// Wraps host memory for the GPU. `validate` makes the kernel pin it once now, which fails
     /// where the memory is not there or cannot be written.
     fn userptr(&self, va: u64, size: u64, validate: bool) -> Option<u32> {
@@ -1030,6 +1078,57 @@ impl Direct {
         self.raw(&[pkt3(IT_SET_SH_REG_INDEX, 2, false), offset | index << 28, value]);
     }
 
+    /// Accounts for a launch that is about to be emitted. A program not yet timed runs in a
+    /// submission of its own: the caller flushes right after emitting it when this returns true.
+    /// Otherwise the submission being built is cut first if the launch would take it past the
+    /// target duration.
+    fn pace_launch(&mut self, program: u64, units: f64) -> Result<bool, String> {
+        let units = units.max(1.0);
+        let Some(&rate) = self.pace.rates.get(&program) else {
+            if self.work {
+                self.flush()?;
+            }
+            self.pace.launches.push((program, units));
+            return Ok(true);
+        };
+        let estimate = rate * units;
+        if self.work && self.pace.estimate_ns + estimate > self.pace.target_ns {
+            self.flush()?;
+        }
+        self.pace.estimate_ns += estimate;
+        self.pace.launches.push((program, units));
+        Ok(false)
+    }
+
+    /// Learns from a submission that took `elapsed_ns`.
+    fn pace_learn(&mut self, elapsed_ns: f64) {
+        // A submission's duration is only known to about this much, so a rate measured over few
+        // units says little about many: it is taken as the upper bound the measurement allows.
+        const NOISE_NS: f64 = 300e3;
+        let launches = std::mem::take(&mut self.pace.launches);
+        let estimate = std::mem::take(&mut self.pace.estimate_ns);
+        let Some(&(first, _)) = launches.first() else { return };
+        let net = elapsed_ns;
+        if launches.iter().all(|&(program, _)| program == first) {
+            let units: f64 = launches.iter().map(|&(_, units)| units).sum();
+            let measured = (elapsed_ns + NOISE_NS) / units;
+            let rate = self.pace.rates.entry(first).or_insert(measured);
+            // Slower than expected counts at once, faster only gradually.
+            *rate = if measured > *rate { measured } else { *rate * 0.9 + measured * 0.1 };
+        } else if estimate > 0.0 && (net > estimate * 1.5 || net < estimate * 0.5) {
+            // Slower than expected counts at once, faster only gradually.
+            let scale = if net > estimate { (net / estimate).min(8.0) } else { 0.9 };
+            let mut seen = std::collections::HashSet::new();
+            for (program, _) in launches {
+                if seen.insert(program) {
+                    if let Some(rate) = self.pace.rates.get_mut(&program) {
+                        *rate *= scale;
+                    }
+                }
+            }
+        }
+    }
+
     fn room(&mut self, dwords: usize) -> Result<(), String> {
         // The kernel gives one submission a few seconds before it resets the GPU, so a long
         // stretch of launches goes out in several.
@@ -1046,7 +1145,8 @@ impl Direct {
     /// Starts an indirect buffer from the context's clear state and the allocation limits that
     /// belong to this GPU, not to the guest.
     fn begin(&mut self) {
-        self.synced_at = usize::MAX;
+        // The submission before this one ended with everything written out.
+        self.unsynced = false;
         self.emitted = Default::default();
         self.raw(&[0xc001_2800, 0x8000_0000, 0x8000_0000]); // CONTEXT_CONTROL
         self.raw(&[0xc000_1200, 0]); // CLEAR_STATE
@@ -1102,11 +1202,23 @@ impl Direct {
 
     /// A guest packet passed through as it is. `work` marks one that launches GPU work.
     pub fn packet(&mut self, words: &[u32], work: bool) -> Result<(), String> {
+        let alone = if work {
+            let program = self.bound.values().fold(0x6472_6177u64, |key, &hash| {
+                key.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(hash)
+            });
+            self.pace_launch(program, 1.0)?
+        } else {
+            false
+        };
         self.room(words.len() + 8)?;
         self.raw(words);
         if work {
             self.work = true;
+            self.unsynced = true;
             self.stats.draws += 1;
+        }
+        if alone {
+            self.flush()?;
         }
         Ok(())
     }
@@ -1114,6 +1226,7 @@ impl Direct {
     /// Points a stage at the re-encoded form of a guest program. `rsrc1` is the guest's value.
     pub fn bind(&mut self, program: &Program<'_>, rsrc1: u32) -> Result<(), String> {
         let (va, vgprs) = self.program(program)?;
+        self.bound.insert(program.pgm_lo, program.hash);
         self.room(24)?;
         self.set(BANK_SH, program.pgm_lo, (va >> 8) as u32);
         self.set(BANK_SH, program.pgm_lo + 1, (va >> 40) as u32);
@@ -1136,7 +1249,7 @@ impl Direct {
     /// invalidated. The command processor waits for that before it goes on, as a reader of a
     /// surface that was just drawn must.
     pub fn sync(&mut self) {
-        if self.stream.is_empty() || self.synced_at == self.stream.len() {
+        if self.stream.is_empty() || !self.unsynced {
             return;
         }
         self.sync_seq = self.sync_seq.wrapping_add(1).max(1);
@@ -1177,7 +1290,7 @@ impl Direct {
             0xc000_4200, // PFP_SYNC_ME
             0,
         ]);
-        self.synced_at = self.stream.len();
+        self.unsynced = false;
     }
 
     /// A point the guest's stream orders its work at.
@@ -1268,12 +1381,25 @@ impl Direct {
             }
         }
         self.work = true;
+        self.unsynced = true;
         self.stats.draws += 1;
         Ok(())
     }
 
     pub fn dispatch(&mut self, dispatch: &Dispatch<'_>) -> Result<(), String> {
         let (va, vgprs) = self.program(&dispatch.program)?;
+        let alone = match dispatch.launch {
+            ComputeLaunch::Direct { counts, initiator } => {
+                let mut threads = counts.iter().map(|&count| f64::from(count)).product::<f64>();
+                // Counts are in threads when the initiator says so, in groups otherwise.
+                if initiator & (1 << 5) == 0 {
+                    threads *= dispatch.threads.iter().map(|&count| f64::from(count)).product::<f64>();
+                }
+                self.pace_launch(dispatch.program.hash, threads)?
+            }
+            // The counts are the GPU's to read: each such launch is one unit of its own kind.
+            ComputeLaunch::Indirect { .. } => self.pace_launch(dispatch.program.hash ^ 0x696e_6469_7265_6374, 1.0)?,
+        };
         self.room(96)?;
         for axis in 0..3 {
             self.set(BANK_SH, SH_COMPUTE_START_X + axis as u32, dispatch.start[axis]);
@@ -1289,6 +1415,9 @@ impl Direct {
             with_vgprs(dispatch.rsrc1, vgprs, dispatch.program.wave32),
         );
         self.set(BANK_SH, SH_COMPUTE_PGM_RSRC1 + 1, dispatch.rsrc2);
+        // A program with shader-local memory (LDS_SIZE) runs on the compute units trusted with it.
+        let local = dispatch.rsrc2 >> 15 & 0x1ff != 0;
+        self.set(BANK_SH, SH_COMPUTE_STATIC_THREAD_MGMT_SE0, if local { self.lds_cus } else { u32::MAX });
         for reg in dispatch.user {
             if reg.offset < 16 {
                 self.set(BANK_SH, SH_COMPUTE_USER_DATA_0 + reg.offset, reg.value);
@@ -1304,13 +1433,21 @@ impl Direct {
             }
         }
         self.work = true;
+        self.unsynced = true;
         self.stats.dispatches += 1;
+        if alone {
+            self.flush()?;
+        }
         Ok(())
     }
 
     /// Writes words to GPU memory in command order. The caller orders it after earlier work
     /// with `sync` when that work must be complete first.
     pub fn write_words(&mut self, va: u64, words: &[u32]) -> Result<(), String> {
+        // The write goes to memory past the GPU's caches: what earlier launches still hold in
+        // them is written out and dropped first, or it would hide or overwrite these words.
+        self.room(48)?;
+        self.sync();
         for (index, chunk) in words.chunks(0x1000).enumerate() {
             self.room(chunk.len() + 8)?;
             let at = va + (index * 0x1000 * 4) as u64;
@@ -1432,9 +1569,14 @@ impl Direct {
                 }
             };
             if self.follow_host && !repaired {
-                if let Err(error) = unsafe { self.sync_host_memory() } {
-                    release(held);
-                    return Err(error);
+                // The count is read first: a change during the reading is then seen next time.
+                let now = self.epoch.map(|epoch| unsafe { epoch() });
+                if now.is_none() || now != self.synced_epoch || attempt != 0 {
+                    if let Err(error) = unsafe { self.sync_host_memory() } {
+                        release(held);
+                        return Err(error);
+                    }
+                    self.synced_epoch = now;
                 }
             }
             let mut entries = vec![
@@ -1481,13 +1623,43 @@ impl Direct {
         let mut fence = CsFence { context: self.ctx, ip_type: IP_GFX, ip_instance: 0, ring: 0, fence: seq };
         let mut expired = 0;
         let timeout = Duration::from_secs(120).as_nanos() as u64;
-        check(
+        if let Err(error) = check(
             unsafe { amdgpu_cs_query_fence_status(&mut fence, timeout, 0, &mut expired) },
             "fence wait",
-        )?;
+        ) {
+            // The kernel gave up on the submission: say what it held.
+            let mut programs: Vec<(u64, f64, usize)> = Vec::new();
+            for &(program, units) in &self.pace.launches {
+                match programs.iter_mut().find(|entry| entry.0 == program) {
+                    Some(entry) => {
+                        entry.1 += units;
+                        entry.2 += 1;
+                    }
+                    None => programs.push((program, units, 1)),
+                }
+            }
+            let held: Vec<String> = programs
+                .iter()
+                .take(6)
+                .map(|&(program, units, count)| {
+                    format!(
+                        "{count} of {program:016x} ({units} units at {:.0} ns)",
+                        self.pace.rates.get(&program).copied().unwrap_or(f64::NAN)
+                    )
+                })
+                .collect();
+            return Err(format!(
+                "{error} after {:.1} s; the submission held {} launches expected to take {:.0} ms: {}",
+                started.elapsed().as_secs_f64(),
+                self.pace.launches.len(),
+                self.pace.estimate_ns / 1e6,
+                held.join(", ")
+            ));
+        }
         let elapsed = started.elapsed();
         self.stats.submits += 1;
         self.stats.gpu_ns += elapsed.as_nanos() as u64;
+        self.pace_learn(elapsed.as_nanos() as f64);
         let mut reset = 0u64;
         unsafe { amdgpu_cs_query_reset_state2(self.ctx, &mut reset) };
         let marker = unsafe { self.marker.cpu.cast::<u32>().read_volatile() };
@@ -1566,6 +1738,8 @@ impl Direct {
         unsafe {
             std::ptr::copy_nonoverlapping(table.as_ptr(), self.own[params].cpu.cast::<u32>(), table.len());
         }
+        // The copy is work like any other; its cost is learned per element.
+        let _ = self.pace_launch(0x7265_6164_6261_636b, f64::from(width) * f64::from(height))?;
         self.room(96)?;
         self.sync();
         for axis in 0..3 {
@@ -1583,6 +1757,7 @@ impl Direct {
         self.set(BANK_SH, SH_COMPUTE_USER_DATA_0 + 1, (self.own[params].va >> 32) as u32);
         self.raw(&[pkt3(IT_DISPATCH_DIRECT, 4, true), groups, height, 1, 1]);
         self.work = true;
+        self.unsynced = true;
         self.flush()?;
         let rows = unsafe {
             std::slice::from_raw_parts(self.own[output].cpu.cast::<u32>(), pitch as usize * height as usize)
@@ -1754,5 +1929,453 @@ mod tests {
             }
         }
         println!("direct fill: {:?}", direct.stats);
+    }
+
+    /// Hardware probe, needs the idle iGPU:
+    /// `cargo test --lib direct::tests::lds_atomics -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn lds_atomics_return_in_lane_order() {
+        static PROBE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lds_order_probe.bin"));
+        let code: Vec<u32> = PROBE.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        let node = crate::amdgpu::default_render_node().unwrap();
+        let mut direct = Direct::open(&node).unwrap();
+        const BASE: u64 = 0x20_0000_0000;
+        const SIZE: u64 = 4 << 20;
+        let mapped = unsafe { mmap(BASE as *mut c_void, SIZE as usize, 3, 0x2 | 0x20 | 0x100000, -1, 0) };
+        assert_eq!(mapped as u64, BASE, "fixed guest mapping");
+        let words = unsafe { std::slice::from_raw_parts_mut(BASE as *mut u32, (SIZE / 4) as usize) };
+        words[0x400..0x400 + code.len()].copy_from_slice(&code);
+        let output = BASE + 0x10000;
+        unsafe { direct.sync_memory(&[(BASE, SIZE)]).unwrap() };
+        let user = [
+            Reg { offset: 0, value: output as u32 },
+            Reg { offset: 1, value: (output >> 32) as u32 },
+        ];
+        const GROUPS: u32 = 512;
+        for (name, group, limits) in [
+            ("one wave a group", 64u32, 0u32),
+            ("four waves a group", 256, 0),
+            ("four waves, SIMD_DEST_CNTL", 256, 1 << 22),
+            ("four waves, FORCE_SIMD_DIST", 256, 1 << 23),
+            ("four waves, both", 256, 3 << 22),
+            ("four waves, one group a CU", 256, 1 << 12),
+            ("four waves, WAVES_PER_SH 4", 256, 4),
+        ] {
+            let mut wrong = 0;
+            let mut sample = String::new();
+            for round in 0..4 {
+                words[0x4000..0x4000 + (GROUPS * 256) as usize].fill(0xdead_beef);
+                direct.set_reg(BANK_SH, SH_COMPUTE_RESOURCE_LIMITS, limits).unwrap();
+                direct
+                    .dispatch(&Dispatch {
+                        program: Program { pgm_lo: SH_COMPUTE_PGM_LO, guest_va: BASE + 0x1000, hash: 77, code: &code, wave32: false },
+                        rsrc1: 0x402c_0084,
+                        rsrc2: (2 << 1) | (1 << 7) | (1 << 15),
+                        threads: [group, 1, 1],
+                        start: [0; 3],
+                        user: &user,
+                        launch: ComputeLaunch::Direct { counts: [GROUPS, 1, 1], initiator: 0x41 },
+                    })
+                    .unwrap();
+                direct.flush().unwrap();
+                for g in 0..GROUPS {
+                    for t in 0..group {
+                        let got = words[0x4000 + (g * 256 + t) as usize];
+                        if got != t % 64 {
+                            wrong += 1;
+                            if sample.len() < 300 {
+                                sample += &format!(" r{round} g{g} t{t}={got}");
+                            }
+                        }
+                    }
+                }
+            }
+            println!("{name}: {wrong} of {} ranks out of lane order;{sample}", 4 * GROUPS * group);
+        }
+    }
+
+    /// Hardware probe: shader-local memory must return what was written to it. Prints, for each
+    /// record position within a 128-byte row and each of its four dwords, how many reads came
+    /// back wrong: `cargo test --lib direct::tests::lds_memory -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn lds_memory_reads_back() {
+        static WIDE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lds_memory_probe.bin"));
+        static PAIRS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lds_memory_probe_b64.bin"));
+        let pairs = std::env::var("NEO_DIRECT_PROBE").is_ok_and(|v| v == "b64");
+        println!("{} accesses", if pairs { "paired 64-bit" } else { "128-bit" });
+        let code: Vec<u32> = if pairs { PAIRS } else { WIDE }.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        let node = crate::amdgpu::default_render_node().unwrap();
+        let mut direct = Direct::open(&node).unwrap();
+        const BASE: u64 = 0x20_0000_0000;
+        const SIZE: u64 = 4 << 20;
+        let mapped = unsafe { mmap(BASE as *mut c_void, SIZE as usize, 3, 0x2 | 0x20 | 0x100000, -1, 0) };
+        assert_eq!(mapped as u64, BASE, "fixed guest mapping");
+        let words = unsafe { std::slice::from_raw_parts_mut(BASE as *mut u32, (SIZE / 4) as usize) };
+        words[0x400..0x400 + code.len()].copy_from_slice(&code);
+        let output = BASE + 0x10000;
+        unsafe { direct.sync_memory(&[(BASE, SIZE)]).unwrap() };
+        let number = |name: &str, default: u32| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+        let (repeats, rounds) = (number("NEO_DIRECT_REPEAT", 200), number("NEO_DIRECT_ROUNDS", 28));
+        const GROUPS: u32 = 128;
+        let mut wrong = [[0u32; 4]; 8];
+        let mut bits = [[0u32; 4]; 8];
+        let mut reads = 0u64;
+        for repeat in 0..repeats {
+            let distance = [0u32, 2, 6, 16, 64, 126][repeat as usize % 6];
+            let user: Vec<Reg> =
+                [output as u32, (output >> 32) as u32, rounds, distance].iter().enumerate().map(|(offset, &value)| Reg { offset: offset as u32, value }).collect();
+            words[0x4000..0x4000 + (GROUPS * 64 * 8) as usize].fill(0xdead_beef);
+            direct
+                .dispatch(&Dispatch {
+                    program: Program { pgm_lo: SH_COMPUTE_PGM_LO, guest_va: BASE + 0x1000, hash: 78, code: &code, wave32: false },
+                    rsrc1: 0x402c_0087,
+                    rsrc2: (4 << 1) | (1 << 7) | (4 << 15),
+                    threads: [64, 1, 1],
+                    start: [0; 3],
+                    user: &user,
+                    launch: ComputeLaunch::Direct { counts: [GROUPS, 1, 1], initiator: 0x41 },
+                })
+                .unwrap();
+            direct.flush().unwrap();
+            for g in 0..GROUPS {
+                for t in 0..64u32 {
+                    let slot = (2 * t + distance) & 126;
+                    for k in 0..8u32 {
+                        let got = words[0x4000 + ((g * 64 + t) * 8 + k) as usize];
+                        reads += u64::from(rounds);
+                        if got != 0 {
+                            let position = ((slot + k / 4) % 8) as usize;
+                            wrong[position][(k % 4) as usize] += 1;
+                            bits[position][(k % 4) as usize] |= got;
+                        }
+                    }
+                }
+            }
+        }
+        println!("{reads} dwords read");
+        for position in 0..8 {
+            println!("record {position} of a row: wrong reads {:?}, bits {:x?}", wrong[position], bits[position]);
+        }
+    }
+
+    /// Hardware probe: with SCRATCH_EN and COMPUTE_TMPRING_SIZE set, every wave alive at one time
+    /// gets its own piece of the scratch ring, as a byte offset in the SGPR after the workgroup
+    /// ID: `cargo test --lib direct::tests::scratch_offsets -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn scratch_offsets_are_per_wave() {
+        static PROBE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/scratch_offset_probe.bin"));
+        let code: Vec<u32> = PROBE.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        let node = crate::amdgpu::default_render_node().unwrap();
+        let mut direct = Direct::open(&node).unwrap();
+        const BASE: u64 = 0x20_0000_0000;
+        const SIZE: u64 = 4 << 20;
+        let mapped = unsafe { mmap(BASE as *mut c_void, SIZE as usize, 3, 0x2 | 0x20 | 0x100000, -1, 0) };
+        assert_eq!(mapped as u64, BASE, "fixed guest mapping");
+        let words = unsafe { std::slice::from_raw_parts_mut(BASE as *mut u32, (SIZE / 4) as usize) };
+        words[0x400..0x400 + code.len()].copy_from_slice(&code);
+        let output = BASE + 0x10000;
+        unsafe { direct.sync_memory(&[(BASE, SIZE)]).unwrap() };
+        let user = [Reg { offset: 0, value: output as u32 }, Reg { offset: 1, value: (output >> 32) as u32 }];
+        const GROUPS: u32 = 256;
+        for ring in [0x20500u32, 0x1040] {
+            words[0x4000..0x4000 + (GROUPS * 64) as usize].fill(0xdead_beef);
+            direct.set_reg(BANK_SH, SH_COMPUTE_TMPRING_SIZE, ring).unwrap();
+            direct
+                .dispatch(&Dispatch {
+                    program: Program { pgm_lo: SH_COMPUTE_PGM_LO, guest_va: BASE + 0x1000, hash: 79, code: &code, wave32: false },
+                    rsrc1: 0x402c_0084,
+                    rsrc2: 1 | (2 << 1) | (1 << 7),
+                    threads: [64, 1, 1],
+                    start: [0; 3],
+                    user: &user,
+                    launch: ComputeLaunch::Direct { counts: [GROUPS, 1, 1], initiator: 0x41 },
+                })
+                .unwrap();
+            direct.flush().unwrap();
+            let mut offsets = BTreeMap::new();
+            let mut uneven = 0;
+            for g in 0..GROUPS as usize {
+                let wave = &words[0x4000 + g * 64..0x4000 + g * 64 + 64];
+                uneven += usize::from(wave.iter().any(|&w| w != wave[0]));
+                *offsets.entry(wave[0]).or_insert(0u32) += 1;
+            }
+            println!("ring {ring:#x}: {} distinct offsets, {uneven} waves with unequal lanes: {:x?}", offsets.len(), offsets.iter().take(12).collect::<Vec<_>>());
+        }
+    }
+
+    /// Hardware probe: which high dwords of a flat address select shader-local memory and
+    /// scratch on this GPU: `cargo test --lib direct::tests::flat_windows -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn flat_windows_reach_local_memory_and_scratch() {
+        static PROBE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flat_aperture_probe.bin"));
+        let code: Vec<u32> = PROBE.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        let node = crate::amdgpu::default_render_node().unwrap();
+        let mut direct = Direct::open(&node).unwrap();
+        const BASE: u64 = 0x20_0000_0000;
+        const SIZE: u64 = 4 << 20;
+        let mapped = unsafe { mmap(BASE as *mut c_void, SIZE as usize, 3, 0x2 | 0x20 | 0x100000, -1, 0) };
+        assert_eq!(mapped as u64, BASE, "fixed guest mapping");
+        let words = unsafe { std::slice::from_raw_parts_mut(BASE as *mut u32, (SIZE / 4) as usize) };
+        words[0x400..0x400 + code.len()].copy_from_slice(&code);
+        let (output, scratch) = (BASE + 0x10000, BASE + 0x100000);
+        unsafe { direct.sync_memory(&[(BASE, SIZE)]).unwrap() };
+        const GROUPS: u32 = 16;
+        // The probe goes through the same lowering as guest programs, which moves the PS5's
+        // windows (0x8000_0000 and 0x7000_0000) to this GPU's. An address in neither window
+        // would hang the GPU, so `NEO_DIRECT_LDS_HIGH` and `NEO_DIRECT_SCRATCH_HIGH` (hexadecimal)
+        // try one other candidate at a time.
+        let number = |name: &str| std::env::var(name).ok().and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
+        for highs in [[0x2000_0000, 0x8000_0000, 0x1000_0000, 0x7000_0000], [number("NEO_DIRECT_LDS_HIGH"), 0, number("NEO_DIRECT_SCRATCH_HIGH"), 0]] {
+            let user: Vec<Reg> = [output as u32, (output >> 32) as u32, scratch as u32, (scratch >> 32) as u32, highs[0], highs[1], highs[2], highs[3]]
+                .iter()
+                .enumerate()
+                .map(|(offset, &value)| Reg { offset: offset as u32, value })
+                .collect();
+            words[0x4000..0x4000 + (GROUPS * 64 * 4) as usize].fill(0xdead_beef);
+            direct.set_reg(BANK_SH, SH_COMPUTE_TMPRING_SIZE, 0x1040).unwrap();
+            direct
+                .dispatch(&Dispatch {
+                    program: Program { pgm_lo: SH_COMPUTE_PGM_LO, guest_va: BASE + 0x1000, hash: 80, code: &code, wave32: false },
+                    rsrc1: 0x402c_0085,
+                    rsrc2: 1 | (8 << 1) | (1 << 7) | (2 << 15),
+                    threads: [64, 1, 1],
+                    start: [0; 3],
+                    user: &user,
+                    launch: ComputeLaunch::Direct { counts: [GROUPS, 1, 1], initiator: 0x41 },
+                })
+                .unwrap();
+            direct.flush().unwrap();
+            let mut hits = [0u32; 4];
+            for g in 0..GROUPS {
+                for t in 0..64u32 {
+                    let got = &words[0x4000 + ((g * 64 + t) * 4) as usize..][..4];
+                    for k in 0..4 {
+                        hits[k] += u32::from(got[k] == t + if k % 2 == 0 { 100 } else { 1000 });
+                    }
+                }
+            }
+            println!(
+                "of {} threads: LDS through {:#x}: {}, through {:#x}: {}; scratch through {:#x}: {}, through {:#x}: {} (first thread read {:x?})",
+                GROUPS * 64, highs[0], hits[0], highs[1], hits[1], highs[2], hits[2], highs[3], hits[3], &words[0x4000..0x4004]
+            );
+        }
+    }
+
+    /// Runs a dumped guest radix-scatter program (`NEO_DIRECT_SCATTER=<program-9164....bin>`) over
+    /// records whose keys are all equal, where every pass must leave the order as it is:
+    /// `cargo test --lib direct::tests::guest_scatter -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn guest_scatter_keeps_equal_keys_in_order() {
+        let Ok(path) = std::env::var("NEO_DIRECT_SCATTER") else {
+            println!("NEO_DIRECT_SCATTER is not set");
+            return;
+        };
+        let code: Vec<u32> = std::fs::read(path).unwrap().chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        let limits: u32 = std::env::var("NEO_DIRECT_LIMITS").ok().and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
+        let node = crate::amdgpu::default_render_node().unwrap();
+        let mut direct = Direct::open(&node).unwrap();
+        const BASE: u64 = 0x20_0000_0000;
+        const SIZE: u64 = 16 << 20;
+        let mapped = unsafe { mmap(BASE as *mut c_void, SIZE as usize, 3, 0x2 | 0x20 | 0x100000, -1, 0) };
+        assert_eq!(mapped as u64, BASE, "fixed guest mapping");
+        let words = unsafe { std::slice::from_raw_parts_mut(BASE as *mut u32, (SIZE / 4) as usize) };
+        const CODE: u64 = 0x1000;
+        const HEADER: u64 = 0x10000;
+        const PREFIX: u64 = 0x20000;
+        const COUNTERS: u64 = 0x30000;
+        const SCRATCH: u64 = 0x100000;
+        const A: u64 = 0x400000;
+        const B: u64 = 0x800000;
+        words[(CODE / 4) as usize..(CODE / 4) as usize + code.len()].copy_from_slice(&code);
+        unsafe { direct.sync_memory(&[(BASE, SIZE)]).unwrap() };
+        let at = |offset: u64| (BASE + offset) as u32;
+        let high = (BASE >> 32) as u32;
+        for n in [585u32, 2669, 21010] {
+            let blocks = n.div_ceil(512);
+            words[(SCRATCH / 4) as usize..(SCRATCH / 4) as usize + (blocks * 256) as usize].fill(0);
+            words[(COUNTERS / 4) as usize..(COUNTERS / 4) as usize + 16].fill(0);
+            for pass in 0..8usize {
+                for digit in 0..256usize {
+                    words[(PREFIX / 4) as usize + pass * 256 + digit] = if digit == 0 { 0 } else { n };
+                }
+            }
+            let header = [
+                at(PREFIX), high | 4 << 16, 0x800, 0x5204,
+                at(COUNTERS), high | 4 << 16, 16, 0x5204,
+                at(SCRATCH), high,
+            ];
+            words[(HEADER / 4) as usize..(HEADER / 4) as usize + header.len()].copy_from_slice(&header);
+            for i in 0..n as usize {
+                words[(A / 4) as usize + i * 4..(A / 4) as usize + i * 4 + 4].copy_from_slice(&[0, 0, i as u32, 0]);
+            }
+            words[(B / 4) as usize..(B / 4) as usize + n as usize * 4].fill(0xeeee_eeee);
+            let mut report = format!("{n} records, limits {limits:#x}:");
+            for pass in 0..8u32 {
+                let (source, target) = if pass % 2 == 0 { (A, B) } else { (B, A) };
+                // Each pass is judged alone: it starts from records in order and a blank target.
+                for i in 0..n as usize {
+                    words[(source / 4) as usize + i * 4..(source / 4) as usize + i * 4 + 4].copy_from_slice(&[0, 0, i as u32, 0]);
+                }
+                words[(target / 4) as usize..(target / 4) as usize + n as usize * 4].fill(0xeeee_eeee);
+                let user = [
+                    at(HEADER), high, at(source), high, at(target), high, n, blocks, pass << 28 | 0x0800_0200,
+                ];
+                let user: Vec<Reg> = user.iter().enumerate().map(|(offset, &value)| Reg { offset: offset as u32, value }).collect();
+                direct.set_reg(BANK_SH, SH_COMPUTE_RESOURCE_LIMITS, limits).unwrap();
+                // NEO_DIRECT_SH=<offset>=<value>,... (hex) sets further SH registers the way a guest would.
+                for pair in std::env::var("NEO_DIRECT_SH").unwrap_or_default().split(',').filter(|pair| !pair.is_empty()) {
+                    let (offset, value) = pair.split_once('=').unwrap();
+                    direct.set_reg(BANK_SH, u32::from_str_radix(offset, 16).unwrap(), u32::from_str_radix(value, 16).unwrap()).unwrap();
+                }
+                direct
+                    .dispatch(&Dispatch {
+                        program: Program { pgm_lo: SH_COMPUTE_PGM_LO, guest_va: BASE + CODE, hash: 0x9164, code: &code, wave32: false },
+                        rsrc1: 0x402c_0084,
+                        rsrc2: 0x0003_0012,
+                        threads: [256, 1, 1],
+                        start: [0; 3],
+                        user: &user,
+                        launch: ComputeLaunch::Direct { counts: [blocks, 1, 1], initiator: 0x41 },
+                    })
+                    .unwrap();
+                direct.flush().unwrap();
+                let out = &words[(target / 4) as usize..(target / 4) as usize + n as usize * 4];
+                let moved: Vec<String> = (0..n as usize)
+                    .filter(|&i| out[i * 4 + 2] != i as u32)
+                    .take(12)
+                    .map(|i| format!("{i}<-{:#x}", out[i * 4 + 2]))
+                    .collect();
+                let count = (0..n as usize).filter(|&i| out[i * 4 + 2] != i as u32).count();
+                report += &format!("\n  pass {pass}: {count} out of place {}", moved.join(" "));
+            }
+            println!("{report}");
+        }
+    }
+
+    /// Runs a dumped guest bitonic-sort program (`NEO_DIRECT_BITONIC=<program-01c4....bin>`) with the
+    /// pass schedule the guest uses and checks the order of the result:
+    /// `cargo test --lib direct::tests::guest_bitonic -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn guest_bitonic_sort_orders_records() {
+        let Ok(path) = std::env::var("NEO_DIRECT_BITONIC") else {
+            println!("NEO_DIRECT_BITONIC is not set");
+            return;
+        };
+        let code: Vec<u32> = std::fs::read(path).unwrap().chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        let node = crate::amdgpu::default_render_node().unwrap();
+        let mut direct = Direct::open(&node).unwrap();
+        const BASE: u64 = 0x20_0000_0000;
+        const SIZE: u64 = 16 << 20;
+        let mapped = unsafe { mmap(BASE as *mut c_void, SIZE as usize, 3, 0x2 | 0x20 | 0x100000, -1, 0) };
+        assert_eq!(mapped as u64, BASE, "fixed guest mapping");
+        let words = unsafe { std::slice::from_raw_parts_mut(BASE as *mut u32, (SIZE / 4) as usize) };
+        const CODE: u64 = 0x1000;
+        let data_at: u64 = 0x400000 + std::env::var("NEO_DIRECT_OFFSET").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
+        words[(CODE / 4) as usize..(CODE / 4) as usize + code.len()].copy_from_slice(&code);
+        unsafe { direct.sync_memory(&[(BASE, SIZE)]).unwrap() };
+        let key = |r: &[u32]| (r[1], r[0], r[3] & 0x3fff_ffff, r[2]);
+        let each = std::env::var("NEO_DIRECT_EACH").is_ok();
+        let number = |name: &str| std::env::var(name).ok().and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+        let rsrc1 = number("NEO_DIRECT_RSRC1").unwrap_or(0x402c_0084);
+        let repeats = number("NEO_DIRECT_REPEAT").unwrap_or(1);
+        let mut failed = 0;
+        let mut changed = [[0u32; 4]; 8];
+        let mut flipped = [[0u32; 4]; 8];
+        for round in 0..repeats {
+        for (name, n, order) in [("in order", 585u32, 0u32), ("in order", 2669, 0), ("in order", 15575, 0), ("shuffled", 585, 1), ("shuffled", 15575, 1), ("random keys", 15575, 2)] {
+            let mut seed = 0x1234_5678u32;
+            let mut next = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed
+            };
+            let mut ids: Vec<u32> = (0..n).collect();
+            if order != 0 {
+                for i in (1..n as usize).rev() {
+                    ids.swap(i, next() as usize % (i + 1));
+                }
+            }
+            let data = (data_at / 4) as usize;
+            for (i, &id) in ids.iter().enumerate() {
+                let code = if order == 2 { [next(), next() & 0xffff] } else { [0, 0] };
+                words[data + i * 4..data + i * 4 + 4].copy_from_slice(&[code[0], code[1], id, 0]);
+            }
+            // NEO_DIRECT_KEYS=<keys-....bin> sorts records a guest run left behind instead (256 bytes
+            // of header, then the records).
+            let mut n = n;
+            if let Ok(path) = std::env::var("NEO_DIRECT_KEYS") {
+                let records: Vec<u32> = std::fs::read(path).unwrap()[256..].chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+                n = (records.len() / 4) as u32;
+                words[data..data + records.len()].copy_from_slice(&records);
+            }
+            let padded = n.next_power_of_two().max(128);
+            let groups = padded / 128;
+            let mut passes = vec![[1u32, 1, 28, 0]];
+            let mut level = 7;
+            while (1u32 << level) < padded {
+                passes.push([1 << level, 1 << level, 7, level - 6]);
+                passes.push([1 << level, 1 << (level - 7), level - 6, 0]);
+                level += 1;
+            }
+            let first_only = std::env::var("NEO_DIRECT_FIRST_ONLY").is_ok();
+            if first_only {
+                passes.truncate(1);
+            }
+            let input = words[data..data + n as usize * 4].to_vec();
+            for pass in &passes {
+                let user = [(BASE + data_at) as u32, (BASE >> 32) as u32, n, pass[0], pass[1], pass[2], pass[3]];
+                let user: Vec<Reg> = user.iter().enumerate().map(|(offset, &value)| Reg { offset: offset as u32, value }).collect();
+                direct
+                    .dispatch(&Dispatch {
+                        program: Program { pgm_lo: SH_COMPUTE_PGM_LO, guest_va: BASE + CODE, hash: 0x01c4, code: &code, wave32: false },
+                        rsrc1,
+                        rsrc2: 0x0002_008e,
+                        threads: [64, 1, 1],
+                        start: [0; 3],
+                        user: &user,
+                        launch: ComputeLaunch::Direct { counts: [groups, 1, 1], initiator: 0x41 },
+                    })
+                    .unwrap();
+                if each {
+                    direct.flush().unwrap();
+                } else {
+                    direct.barrier().unwrap();
+                }
+            }
+            direct.flush().unwrap();
+            let out = &words[data..data + n as usize * 4];
+            if first_only && order == 0 {
+                // Records in order stay where they are: every difference is a fault.
+                for (i, (a, b)) in input.iter().zip(out.iter()).enumerate() {
+                    if a != b {
+                        changed[i / 4 % 8][i % 4] += 1;
+                        flipped[i / 4 % 8][i % 4] |= a ^ b;
+                    }
+                }
+            }
+            let bad: Vec<usize> = (1..n as usize).filter(|&i| key(&out[(i - 1) * 4..i * 4]) >= key(&out[i * 4..i * 4 + 4])).collect();
+            let mut seen: Vec<u32> = (0..n as usize).map(|i| out[i * 4 + 2]).collect();
+            seen.sort_unstable();
+            seen.dedup();
+            if repeats == 1 || !bad.is_empty() || seen.len() != n as usize {
+                println!("{n} records {name}: {} order violations {:?}, {} of {n} records present", bad.len(), &bad[..bad.len().min(10)], seen.len());
+            }
+            failed += u32::from(!bad.is_empty() || seen.len() != n as usize);
+        }
+        let _ = round;
+        }
+        println!("{failed} of {} sorts wrong", repeats * 6);
+        if std::env::var("NEO_DIRECT_FIRST_ONLY").is_ok() {
+            for position in 0..8 {
+                println!("record {position} of a row: changed dwords {:?}, bits {:x?}", changed[position], flipped[position]);
+            }
+        }
     }
 }

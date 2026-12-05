@@ -8,6 +8,10 @@
 //! - Checked 2D image_sample_a forms become image_sample with the proven sampler
 //!   unchanged. The proof allows a zero fourth word or the audited opaque-white red sample.
 //! - Full-dword SDWA v_mov_b32 negation of a VGPR or VCC_LO becomes a sign-bit XOR.
+//! For the direct-drive executor only (`lower_permissive`):
+//! - 128-bit accesses to shader-local memory become pairs of 64-bit accesses.
+//! - Flat accesses get their address moved from the PS5's scratch and shader-local memory windows
+//!   to the ones the Linux driver sets up.
 //! Positions change when MADs split, so layout.rs re-targets branches and PC-relative addresses.
 
 use super::layout::{Target, is_branch, lay_out};
@@ -20,7 +24,12 @@ use sampler::{MeshSamplerProof, checked_sample_a_sites};
 
 const V_ADD_F32_E64: u32 = 0x103;
 const V_MUL_F32_E64: u32 = 0x108;
+const V_MIN_U32_E64: u32 = 0x113;
+const V_LSHRREV_B32_E64: u32 = 0x116;
 const V_XOR_B32_E64: u32 = 0x11d;
+const V_SUB_NC_U32_E64: u32 = 0x126;
+const V_MUL_LO_U32: u32 = 0x169;
+const V_MOV_B32_E64: u32 = 0x181;
 const V_MAC_F32_E64: u16 = 0x11F;
 const V_MAD_F32: u16 = 0x141;
 const VOP2_MAC_F32: u16 = 0x1F;
@@ -47,7 +56,8 @@ const SAMPLE_2D_RED: u32 = SAMPLE_2D | (1 << 8);
 
 pub struct Lowered {
     pub code: Vec<u32>,
-    /// VGPRs the lowered program needs (the PS5 count, plus one if a multiply-add was split).
+    /// VGPRs the lowered program needs (the PS5 count, plus one if a multiply-add was split or
+    /// two if a flat address was moved).
     pub vgprs: u32,
     pub mads: usize,
     pub branches: usize,
@@ -226,6 +236,66 @@ fn normalize_single(inst: &Inst, mesh: bool, gs9302: bool) -> Option<Inst> {
     Some(xor)
 }
 
+const DS_WRITE2_B64: u16 = 0x4e;
+const DS_READ2_B64: u16 = 0x77;
+const DS_WRITE_B128: u16 = 0xdf;
+const DS_READ_B128: u16 = 0xff;
+
+/// A 128-bit access to shader-local memory as the pair of 64-bit accesses that desktop compilers
+/// emit for it: the same bytes at the same addresses in the same instruction size. The 128-bit
+/// forms return flipped bits in the last 16 bytes of a 128-byte row on a hot gfx1036 (the
+/// `lds_memory` probe in `direct.rs` shows it), the paired forms do not.
+fn paired_local_access(inst: &Inst) -> Option<Inst> {
+    if inst.format != Format::Ds || inst.get("gds") != 0 {
+        return None;
+    }
+    let paired = match inst.op {
+        DS_WRITE_B128 => DS_WRITE2_B64,
+        DS_READ_B128 => DS_READ2_B64,
+        _ => return None,
+    };
+    // The pair's offsets count 8-byte units in 8 bits each.
+    let offset = inst.get("offset0") | inst.get("offset1") << 8;
+    if offset % 8 != 0 || offset / 8 >= 255 {
+        return None;
+    }
+    let mut native = inst.clone();
+    native.op = paired;
+    native.set("op", u32::from(paired));
+    native.set("offset0", offset / 8);
+    native.set("offset1", offset / 8 + 1);
+    if inst.op == DS_WRITE_B128 {
+        native.set("data1", inst.get("data0") + 2);
+    }
+    Some(native)
+}
+
+/// A flat access with its address moved between memory windows. A flat address whose high dword
+/// is 0x7000_0000 names the wave's scratch on the PS5 and one whose high dword is 0x8000_0000
+/// names shader-local memory. The Linux driver puts those windows at 0x1000_0000 and 0x2000_0000
+/// (SH_MEM_BASES, which only the kernel can write), and an access through the PS5's hangs the
+/// GPU (the `flat_windows` probe in `direct.rs` shows both). The address is rebuilt in the two
+/// spare VGPRs from `tmp` on: its high dword less 0x6000_0000 when it is in either PS5 window,
+/// which no address of guest memory is, and unchanged otherwise.
+fn windowed_flat_access(inst: &Inst, tmp: u32) -> Option<[Inst; 6]> {
+    if inst.format != Format::Flat || inst.get("seg") != 0 {
+        return None;
+    }
+    let (low, high) = (256 + inst.get("addr"), 256 + inst.get("addr") + 1);
+    let (new_low, new_high) = (tmp, tmp + 1);
+    let mut access = inst.clone();
+    access.set("addr", new_low);
+    Some([
+        // 0 for memory, 1 or 2 for the windows.
+        vop3(V_LSHRREV_B32_E64, new_high, [128 + 30, high, 0], 0, 0, 0, 0, None),
+        vop3(V_MIN_U32_E64, new_high, [128 + 1, 256 + new_high, 0], 0, 0, 0, 0, None),
+        vop3(V_MUL_LO_U32, new_high, [256 + new_high, SRC_LITERAL, 0], 0, 0, 0, 0, Some(0x6000_0000)),
+        vop3(V_SUB_NC_U32_E64, new_high, [high, 256 + new_high, 0], 0, 0, 0, 0, None),
+        vop3(V_MOV_B32_E64, new_low, [low, 0, 0], 0, 0, 0, 0, None),
+        access,
+    ])
+}
+
 /// Lowers one PS5 program (the raw code blob, including any data after s_endpgm).
 pub fn lower(code: &[u32]) -> Result<Lowered, String> {
     lower_with_sampler_proof(code, None, false)
@@ -299,6 +369,7 @@ fn lower_inner(
 
     let mut pieces: Vec<Vec<u32>> = Vec::with_capacity(insts.len());
     let mut mads = 0;
+    let mut windowed = 0;
     for (_, i) in &insts {
         let mut w = Vec::new();
         match lower_mad(i, tmp)? {
@@ -306,21 +377,30 @@ fn lower_inner(
                 mads += 1;
                 pair.iter().for_each(|p| p.encode(&mut w));
             }
-            None => normalize_single(i, proof.is_some() || permissive, gs9302)
-                .as_ref()
-                .unwrap_or(i)
-                .encode(&mut w),
+            None => match permissive.then(|| windowed_flat_access(i, tmp)).flatten() {
+                Some(sequence) => {
+                    windowed += 1;
+                    sequence.iter().for_each(|p| p.encode(&mut w));
+                }
+                None => normalize_single(i, proof.is_some() || permissive, gs9302)
+                    .or_else(|| permissive.then(|| paired_local_access(i)).flatten())
+                    .as_ref()
+                    .unwrap_or(i)
+                    .encode(&mut w),
+            },
         }
         pieces.push(w);
     }
-    if mads > 0 && tmp >= 256 {
+    // A split multiply-add takes one spare VGPR and a moved flat address two.
+    let spare = if windowed > 0 { 2 } else { u32::from(mads > 0) };
+    if tmp + spare > 256 {
         return Err("no spare VGPR".into());
     }
     let l = lay_out(&insts, end, tail, pieces, &TARGET)?;
     super::layout::verify(&insts, end, tail, &l, &TARGET)?;
     Ok(Lowered {
         code: l.code,
-        vgprs: ps5_vgprs + (mads > 0) as u32,
+        vgprs: ps5_vgprs + spare,
         mads,
         branches: l.branches,
         pc_relocs: l.pc_relocs,
