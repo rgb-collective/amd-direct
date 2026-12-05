@@ -5,6 +5,7 @@
 //! holds the experiments and tools built on them.
 
 pub mod amdgpu;
+pub mod direct;
 pub mod gfx;
 pub mod guest_atlas_copy;
 pub mod guest_atlas_stamp;

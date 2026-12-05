@@ -1,0 +1,1483 @@
+//! Direct drive: run the guest's own draws and dispatches on the GFX10.3 ring.
+//!
+//! The guest's memory is wrapped in place (userptr) and mapped at the guest's own GPU virtual
+//! addresses inside one sparse reservation, so every descriptor, table and pointer the guest
+//! wrote resolves on the GPU without translation. A draw or dispatch is the guest's register
+//! state with the program addresses replaced by RDNA 2 lowerings of the guest's shaders.
+//!
+//! Work is batched into one indirect buffer until the caller needs its effects in guest memory
+//! (`flush`). Nothing here inspects what a shader reads: selection stays on the GPU.
+
+use crate::isa::rdna2;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::{c_int, c_ulong, c_void};
+use std::fs::OpenOptions;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::ptr::null_mut;
+use std::time::{Duration, Instant};
+
+type DevH = *mut c_void;
+type BoH = *mut c_void;
+type VaH = *mut c_void;
+type CtxH = *mut c_void;
+
+#[repr(C)]
+struct BoAllocRequest {
+    alloc_size: u64,
+    phys_alignment: u64,
+    preferred_heap: u32,
+    flags: u64,
+}
+
+#[repr(C)]
+struct BoListEntry {
+    bo_handle: u32,
+    bo_priority: u32,
+}
+
+#[repr(C)]
+struct CsChunk {
+    chunk_id: u32,
+    length_dw: u32,
+    chunk_data: u64,
+}
+
+#[repr(C)]
+struct CsChunkIb {
+    _pad: u32,
+    flags: u32,
+    va_start: u64,
+    ib_bytes: u32,
+    ip_type: u32,
+    ip_instance: u32,
+    ring: u32,
+}
+
+#[repr(C)]
+struct CsFence {
+    context: CtxH,
+    ip_type: u32,
+    ip_instance: u32,
+    ring: u32,
+    fence: u64,
+}
+
+#[repr(C)]
+struct GemUserptr {
+    addr: u64,
+    size: u64,
+    flags: u32,
+    handle: u32,
+}
+
+#[repr(C)]
+struct GemVa {
+    handle: u32,
+    _pad: u32,
+    operation: u32,
+    flags: u32,
+    va_address: u64,
+    offset_in_bo: u64,
+    map_size: u64,
+}
+
+#[repr(C)]
+struct GemClose {
+    handle: u32,
+    pad: u32,
+}
+
+unsafe extern "C" {
+    fn amdgpu_device_initialize2(
+        fd: c_int,
+        deduplicate: bool,
+        major: *mut u32,
+        minor: *mut u32,
+        dev: *mut DevH,
+    ) -> c_int;
+    fn amdgpu_device_get_fd(dev: DevH) -> c_int;
+    fn amdgpu_device_deinitialize(dev: DevH) -> c_int;
+    fn amdgpu_bo_alloc(dev: DevH, req: *mut BoAllocRequest, bo: *mut BoH) -> c_int;
+    fn amdgpu_bo_cpu_map(bo: BoH, cpu: *mut *mut c_void) -> c_int;
+    fn amdgpu_bo_export(bo: BoH, ty: u32, handle: *mut u32) -> c_int;
+    fn amdgpu_va_range_alloc(
+        dev: DevH,
+        ty: u32,
+        size: u64,
+        align: u64,
+        base_required: u64,
+        va: *mut u64,
+        handle: *mut VaH,
+        flags: u64,
+    ) -> c_int;
+    fn amdgpu_bo_va_op(bo: BoH, offset: u64, size: u64, addr: u64, flags: u64, ops: u32) -> c_int;
+    fn amdgpu_bo_va_op_raw(
+        dev: DevH,
+        bo: BoH,
+        offset: u64,
+        size: u64,
+        addr: u64,
+        flags: u64,
+        ops: u32,
+    ) -> c_int;
+    fn amdgpu_cs_ctx_create(dev: DevH, ctx: *mut CtxH) -> c_int;
+    fn amdgpu_cs_query_reset_state2(ctx: CtxH, flags: *mut u64) -> c_int;
+    fn amdgpu_bo_list_create_raw(dev: DevH, n: u32, entries: *const BoListEntry, handle: *mut u32) -> c_int;
+    fn amdgpu_bo_list_destroy_raw(dev: DevH, handle: u32) -> c_int;
+    fn amdgpu_cs_submit_raw2(
+        dev: DevH,
+        ctx: CtxH,
+        bo_list: u32,
+        n: c_int,
+        chunks: *mut CsChunk,
+        seq: *mut u64,
+    ) -> c_int;
+    fn amdgpu_cs_query_fence_status(f: *mut CsFence, timeout_ns: u64, flags: u64, expired: *mut u32) -> c_int;
+    fn drmCommandWriteRead(fd: c_int, index: c_ulong, data: *mut c_void, size: c_ulong) -> c_int;
+    fn drmIoctl(fd: c_int, request: c_ulong, arg: *mut c_void) -> c_int;
+}
+
+const PAGE: u64 = 4096;
+const DOMAIN_GTT: u32 = 2;
+const CREATE_CPU_ACCESS: u64 = 1;
+const VM_RWX: u64 = (1 << 1) | (1 << 2) | (1 << 3);
+const VM_PRT: u64 = 1 << 4;
+const VA_OP_MAP: u32 = 1;
+const VA_OP_REPLACE: u32 = 4;
+const DRM_AMDGPU_GEM_VA: c_ulong = 0x08;
+const DRM_AMDGPU_GEM_USERPTR: c_ulong = 0x11;
+const USERPTR_REGISTER: u32 = 8;
+const USERPTR_VALIDATE: u32 = 4;
+// DRM_IOW(0x09, struct drm_gem_close)
+const DRM_IOCTL_GEM_CLOSE: c_ulong = 0x4008_6409;
+const CHUNK_ID_IB: u32 = 1;
+const IP_GFX: u32 = 0;
+
+/// The guest address window kept sparse. The library's own buffers are allocated below it.
+pub const GUEST_LO: u64 = 0x8_0000_0000;
+pub const GUEST_HI: u64 = 0x1000_0000_0000;
+/// Guest ranges are wrapped in pieces of at most this size, cut at multiples of it.
+const CHUNK: u64 = 256 << 20;
+const IB_DWORDS: usize = 1 << 19;
+const HEAP_BYTES: u64 = 64 << 20;
+const FENCE_MARKER: u32 = 0xd1ec_7f1e;
+
+static READ_SURFACE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/direct_read_surface.bin"));
+
+fn check(r: c_int, what: &str) -> Result<(), String> {
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(format!("{what} failed: {r} ({})", std::io::Error::from_raw_os_error(r.abs())))
+    }
+}
+
+struct OwnBo {
+    va: u64,
+    size: u64,
+    cpu: *mut u8,
+    kms: u32,
+}
+
+/// One register write in the numbering of a SET_*_REG packet (dword offset in its bank).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Reg {
+    pub offset: u32,
+    pub value: u32,
+}
+
+/// A guest program for one stage. `pgm_lo` is the SH register that holds its address.
+pub struct Program<'a> {
+    pub pgm_lo: u32,
+    pub guest_va: u64,
+    pub hash: u64,
+    pub code: &'a [u32],
+    pub wave32: bool,
+}
+
+pub enum Launch {
+    Auto { vertices: u32 },
+    Indexed { index_va: u64, max_indices: u32, count: u32 },
+    /// The four DRAW_INDIRECT body dwords as the guest wrote them, with its SET_BASE address.
+    Indirect { base: u64, body: [u32; 4] },
+    IndexedIndirect { base: u64, body: [u32; 4], index_va: u64, max_indices: u32 },
+}
+
+pub struct Draw<'a> {
+    pub context: &'a [Reg],
+    pub shader: &'a [Reg],
+    pub uconfig: &'a [Reg],
+    pub programs: &'a [Program<'a>],
+    pub primitive_type: u32,
+    pub index_type: u32,
+    pub instances: u32,
+    pub initiator: u32,
+    pub launch: Launch,
+}
+
+pub enum ComputeLaunch {
+    Direct { counts: [u32; 3], initiator: u32 },
+    Indirect { args_va: u64, initiator: u32 },
+}
+
+pub struct Dispatch<'a> {
+    pub program: Program<'a>,
+    pub rsrc1: u32,
+    pub rsrc2: u32,
+    pub threads: [u32; 3],
+    pub start: [u32; 3],
+    /// (register offset from COMPUTE_USER_DATA_0, value)
+    pub user: &'a [Reg],
+    pub launch: ComputeLaunch,
+}
+
+#[derive(Default, Clone, Copy, Debug)]
+pub struct Stats {
+    pub draws: u64,
+    pub dispatches: u64,
+    pub submits: u64,
+    pub lowered: u64,
+    pub guest_bytes: u64,
+    pub guest_buffers: u64,
+    pub gpu_ns: u64,
+}
+
+struct Lowered {
+    va: u64,
+    vgprs: u32,
+}
+
+pub struct Direct {
+    dev: DevH,
+    fd: c_int,
+    _file: OwnedFd,
+    ctx: CtxH,
+    guest: BTreeMap<u64, (u64, u32)>,
+    follow_host: bool,
+    guard: Option<(unsafe extern "C" fn() -> bool, unsafe extern "C" fn())>,
+    own: Vec<OwnBo>,
+    ib: OwnBo,
+    marker: OwnBo,
+    heap: Vec<(OwnBo, u64)>,
+    shaders: HashMap<(u64, u64), Result<Lowered, String>>,
+    stream: Vec<u32>,
+    work: bool,
+    emitted: [HashMap<u32, u32>; 3],
+    /// Every register the guest stream has set, replayed when a new indirect buffer starts.
+    shadow: [BTreeMap<u32, u32>; 3],
+    /// Stateful packets (index base, instance count and the like) by key, replayed the same way.
+    sticky: BTreeMap<u32, Vec<u32>>,
+    /// The surface reader: its code address and the indices in `own` of its parameter block and
+    /// its output buffer.
+    reader: Option<(u64, usize, usize)>,
+    launched_at_flush: u64,
+    launch_limit: u64,
+    /// Start of the register packet that may still be extended, with its bank and first offset.
+    run: Option<(usize, usize, u32)>,
+    pub stats: Stats,
+    pub trace: bool,
+}
+
+// The handles are plain kernel objects; the owner serializes all use.
+unsafe impl Send for Direct {}
+
+const BANK_CONTEXT: usize = 0;
+const BANK_SH: usize = 1;
+const BANK_UCONFIG: usize = 2;
+
+const IT_NOP: u32 = 0x10;
+const IT_SET_BASE: u32 = 0x11;
+const IT_WRITE_DATA: u32 = 0x37;
+const IT_DMA_DATA: u32 = 0x50;
+const IT_INDEX_BUFFER_SIZE: u32 = 0x13;
+const IT_DISPATCH_DIRECT: u32 = 0x15;
+const IT_DISPATCH_INDIRECT: u32 = 0x16;
+const IT_DRAW_INDIRECT: u32 = 0x24;
+const IT_DRAW_INDEX_INDIRECT: u32 = 0x25;
+const IT_INDEX_BASE: u32 = 0x26;
+const IT_DRAW_INDEX_2: u32 = 0x27;
+const IT_DRAW_INDEX_AUTO: u32 = 0x2d;
+const IT_NUM_INSTANCES: u32 = 0x2f;
+const IT_SET_CONTEXT_REG: u32 = 0x69;
+const IT_SET_SH_REG: u32 = 0x76;
+const IT_SET_UCONFIG_REG: u32 = 0x79;
+const IT_SET_UCONFIG_REG_INDEX: u32 = 0x7a;
+const IT_SET_SH_REG_INDEX: u32 = 0x9b;
+
+const UC_VGT_PRIMITIVE_TYPE: u32 = 0x242;
+const UC_VGT_INDEX_TYPE: u32 = 0x243;
+
+const SH_PS: u32 = 0x08;
+const SH_VS: u32 = 0x48;
+const SH_GS: u32 = 0x88;
+const SH_ES: u32 = 0xc8;
+const SH_HS: u32 = 0x108;
+const SH_LS: u32 = 0x148;
+const SH_COMPUTE_START_X: u32 = 0x204;
+const SH_COMPUTE_NUM_THREAD_X: u32 = 0x207;
+const SH_COMPUTE_PGM_LO: u32 = 0x20c;
+const SH_COMPUTE_PGM_RSRC1: u32 = 0x212;
+const SH_COMPUTE_RESOURCE_LIMITS: u32 = 0x215;
+const SH_COMPUTE_STATIC_THREAD_MGMT_SE0: u32 = 0x216;
+const SH_COMPUTE_TMPRING_SIZE: u32 = 0x218;
+const SH_COMPUTE_STATIC_THREAD_MGMT_SE2: u32 = 0x219;
+const SH_COMPUTE_PGM_RSRC3: u32 = 0x228;
+const SH_COMPUTE_USER_DATA_0: u32 = 0x240;
+
+const HOST_DEFAULTS: &[(usize, u32, u32)] = &[
+    (BANK_SH, 0x030, 7), // SPI_SHADER_REQ_CTRL_PS
+    (BANK_SH, 0x032, 0),
+    (BANK_SH, 0x033, 0),
+    (BANK_SH, 0x034, 0),
+    (BANK_SH, 0x035, 0),
+    (BANK_SH, 0x070, 0), // SPI_SHADER_REQ_CTRL_VS
+    (BANK_SH, 0x072, 0),
+    (BANK_SH, 0x073, 0),
+    (BANK_SH, 0x074, 0),
+    (BANK_SH, 0x075, 0),
+    (BANK_SH, 0x0b2, 0),
+    (BANK_SH, 0x0b3, 0),
+    (BANK_SH, 0x0b4, 0),
+    (BANK_SH, 0x0b5, 0),
+    (BANK_SH, 0x132, 0),
+    (BANK_SH, 0x133, 0),
+    (BANK_SH, 0x134, 0),
+    (BANK_SH, 0x135, 0),
+    (BANK_SH, 0x224, 0), // COMPUTE_USER_ACCUM_0..3
+    (BANK_SH, 0x225, 0),
+    (BANK_SH, 0x226, 0),
+    (BANK_SH, 0x227, 0),
+    (BANK_SH, 0x27d, 0), // COMPUTE_DISPATCH_TUNNEL
+    (BANK_CONTEXT, 0x00e, 0x0000_0002), // DB_DFSM_CONTROL
+    (BANK_CONTEXT, CX_DB_RMI_L2_CACHE_CONTROL, 0x0015_0055),
+    (BANK_CONTEXT, 0x020, 0), // TA_BC_BASE_ADDR
+    (BANK_CONTEXT, 0x021, 0),
+    (BANK_CONTEXT, CX_CB_RMI_GL2_CACHE_CONTROL, 0x0044_0044),
+    (BANK_CONTEXT, 0x1d4, 0x0000_00ff), // SX_PS_DOWNCONVERT_CONTROL
+    (BANK_CONTEXT, 0x20c, 0x0000_0041), // PA_SU_SMALL_PRIM_FILTER_CNTL
+    (BANK_CONTEXT, 0x286, 0x4280_0000), // VGT_HOS_MAX_TESS_LEVEL
+    (BANK_CONTEXT, 0x2ab, 0x0000_0001), // VGT_ESGS_RING_ITEMSIZE
+    (BANK_CONTEXT, 0x2d4, 0xd818_1e0c), // VGT_TESS_DISTRIBUTION
+    (BANK_CONTEXT, 0x312, 0x03ff_0054), // PA_SC_BINNER_CNTL_1
+    (BANK_CONTEXT, 0x314, 0x0000_0200), // PA_SC_NGG_MODE_CNTL
+    (BANK_CONTEXT, 0x316, 0x0000_000e), // VGT_VERTEX_REUSE_BLOCK_CNTL
+    (BANK_CONTEXT, 0x20e, 0x0000_0078), // PA_CL_NGG_CNTL
+    (BANK_CONTEXT, 0x212, 0x0000_0200), // PA_CL_VRS_CNTL
+    (BANK_CONTEXT, 0x103, 0xffff_ffff), // VGT_MULTI_PRIM_IB_RESET_INDX
+    (BANK_CONTEXT, 0x280, 0x0008_0008), // PA_SU_POINT_SIZE
+    (BANK_CONTEXT, 0x281, 0xffff_0000), // PA_SU_POINT_MINMAX
+    (BANK_CONTEXT, 0x1b5, 0x0000_086b), // SPI_INTERP_CONTROL_0
+    (BANK_CONTEXT, 0x2f9, 0x0000_002d), // PA_SU_VTX_CNTL
+    (BANK_CONTEXT, 0x206, 0x0000_043f), // PA_CL_VTE_CNTL
+    (BANK_CONTEXT, 0x20a, 0x3f80_0000), // PA_SU_LINE_STIPPLE_SCALE
+    // Rasterizer and color-pipe setup the guest's GPU has built in and its streams never write.
+    (BANK_CONTEXT, 0x081, 0x8000_0000), // PA_SC_WINDOW_SCISSOR_TL, no window offset
+    (BANK_CONTEXT, 0x082, 0x4000_4000), // PA_SC_WINDOW_SCISSOR_BR
+    (BANK_CONTEXT, 0x083, 0x0000_ffff), // PA_SC_CLIPRECT_RULE
+    (BANK_CONTEXT, 0x109, 0x0000_0418), // CB_DCC_CONTROL
+    (BANK_CONTEXT, 0x201, 0x0013_0000), // DB_EQAA
+    (BANK_CONTEXT, 0x202, 0x00cc_0010), // CB_COLOR_CONTROL: normal mode, copy
+    (BANK_CONTEXT, 0x20b, 0xc000_0000), // PA_SU_PRIM_FILTER_CNTL
+    (BANK_CONTEXT, 0x292, 0x0000_0022), // PA_SC_MODE_CNTL_0
+    (BANK_CONTEXT, 0x293, 0x7602_01bc), // PA_SC_MODE_CNTL_1
+    (BANK_CONTEXT, 0x2dc, 0x0001_8700), // DB_ALPHA_TO_MASK
+    (BANK_CONTEXT, 0x311, 0x19fc_0120), // PA_SC_BINNER_CNTL_0: binning disabled
+    (BANK_UCONFIG, 0x07b, 0x0000_0020), // CP_COHER_START_DELAY
+    (BANK_UCONFIG, 0x249, 0),           // GE_MIN_VTX_INDX
+    (BANK_UCONFIG, 0x24a, 0),           // GE_INDX_OFFSET
+    (BANK_UCONFIG, 0x259, 0xffff_ffff), // GE_MAX_VTX_INDX
+    (BANK_UCONFIG, 0x25a, 0),           // VGT_INSTANCE_BASE_ID
+    (BANK_UCONFIG, 0x25f, 0),           // GE_STEREO_CNTL
+    (BANK_UCONFIG, 0x260, 0x0000_07fe), // GE_PC_ALLOC: all 1023 parameter cache lines
+    (BANK_UCONFIG, 0x262, 0),           // GE_USER_VGPR_EN
+    (BANK_UCONFIG, 0x380, 0),           // TA_CS_BC_BASE_ADDR
+    (BANK_UCONFIG, 0x381, 0),
+];
+/// Cache policies of this GPU's memory interface, which no guest value replaces.
+const CX_DB_RMI_L2_CACHE_CONTROL: u32 = 0x01f;
+const CX_CB_RMI_GL2_CACHE_CONTROL: u32 = 0x104;
+
+/// The value this GPU needs in a register for what the guest's value asks of its own GPU.
+fn host_value(bank: usize, offset: u32, value: u32) -> u32 {
+    const CX_VGT_SHADER_STAGES_EN: u32 = 0x2d5;
+    match (bank, offset) {
+        (BANK_CONTEXT, CX_VGT_SHADER_STAGES_EN) => {
+            let mut stages = value;
+            // The guest's primitive generator runs its merged program without naming an ES
+            // stage. Here that program is the ES stage: the real one, or the domain shader
+            // when tessellation feeds it.
+            const PRIMGEN_EN: u32 = 1 << 13;
+            const HS_EN: u32 = 1 << 2;
+            const ES_EN: u32 = 3 << 3;
+            if stages & PRIMGEN_EN != 0 && stages & ES_EN == 0 {
+                stages |= if stages & HS_EN != 0 { 1 << 3 } else { 2 << 3 };
+            }
+            // MAX_PRIMGRP_IN_WAVE, which this GPU wants at 2.
+            if stages & (0xf << 15) == 0 {
+                stages |= 2 << 15;
+            }
+            stages
+        }
+        _ => value,
+    }
+}
+
+/// Checks that a command stream is a whole number of well-formed packets, because a stream that
+/// is not hangs the ring and resets the GPU.
+fn well_formed(stream: &[u32]) -> Result<(), String> {
+    let mut at = 0;
+    while at < stream.len() {
+        let header = stream[at];
+        let size = match header >> 30 {
+            // A NOP whose count is all ones is a single DWORD.
+            3 if header & 0x3fff_ff00 == 0x3fff_1000 => 1,
+            3 => 2 + ((header >> 16) & 0x3fff) as usize,
+            2 => 1,
+            _ => return Err(format!("command stream DWORD {at:#x} is not a packet header: {header:#010x}")),
+        };
+        if at + size > stream.len() {
+            return Err(format!("the packet at command stream DWORD {at:#x} ({header:#010x}) runs past the end"));
+        }
+        at += size;
+    }
+    Ok(())
+}
+
+fn pkt3(op: u32, body: usize, compute: bool) -> u32 {
+    (3 << 30) | (((body as u32 - 1) & 0x3fff) << 16) | (op << 8) | ((compute as u32) << 1)
+}
+
+/// The stage RSRC1 register that sizes the VGPR allocation of the program at `pgm_lo`.
+fn rsrc1_of(pgm_lo: u32) -> u32 {
+    match pgm_lo {
+        // The merged NGG program is addressed through the ES registers and sized by the GS ones.
+        SH_ES => SH_GS + 2,
+        SH_COMPUTE_PGM_LO => SH_COMPUTE_PGM_RSRC1,
+        other => other + 2,
+    }
+}
+
+fn sh_allowed(offset: u32) -> bool {
+    // Each stage's program, resource and user data registers, and the user data addresses that
+    // the GS and HS stages take ahead of them. RSRC3 and RSRC4 stay this GPU's own.
+    matches!(offset, 0x82 | 0x83 | 0x102 | 0x103)
+        || [SH_PS, SH_VS, SH_GS, SH_ES, SH_HS, SH_LS]
+            .iter()
+            .any(|&base| (base..base + 0x24).contains(&offset))
+}
+
+fn uconfig_allowed(offset: u32) -> bool {
+    (0x240..0x280).contains(&offset) && offset != UC_VGT_PRIMITIVE_TYPE && offset != UC_VGT_INDEX_TYPE
+}
+
+impl Direct {
+    pub fn open(node: &str) -> Result<Direct, String> {
+        let file: OwnedFd = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(node)
+            .map_err(|e| format!("{node}: {e}"))?
+            .into();
+        let (mut major, mut minor, mut dev) = (0, 0, null_mut());
+        // A device of its own: the process may already drive this GPU through another device,
+        // and handles and address space belong to the file a device was opened on.
+        check(
+            unsafe { amdgpu_device_initialize2(file.as_raw_fd(), false, &mut major, &mut minor, &mut dev) },
+            "device init",
+        )?;
+        let fd = unsafe { amdgpu_device_get_fd(dev) };
+        let mut ctx = null_mut();
+        check(unsafe { amdgpu_cs_ctx_create(dev, &mut ctx) }, "ctx create")?;
+
+        // Reserve the guest window before any allocation so the allocator stays out of it.
+        let (mut va, mut handle) = (0u64, null_mut());
+        check(
+            unsafe {
+                amdgpu_va_range_alloc(dev, 0, GUEST_HI - GUEST_LO, PAGE, GUEST_LO, &mut va, &mut handle, 0)
+            },
+            "guest window reservation",
+        )?;
+        if va != GUEST_LO {
+            return Err(format!("guest window reserved at {va:#x}"));
+        }
+        check(
+            unsafe {
+                amdgpu_bo_va_op_raw(dev, null_mut(), 0, GUEST_HI - GUEST_LO, GUEST_LO, VM_PRT, VA_OP_MAP)
+            },
+            "guest window sparse map",
+        )?;
+
+        let mut direct = Direct {
+            dev,
+            fd,
+            _file: file,
+            ctx,
+            guest: BTreeMap::new(),
+            follow_host: false,
+            guard: None,
+            own: Vec::new(),
+            ib: OwnBo { va: 0, size: 0, cpu: null_mut(), kms: 0 },
+            marker: OwnBo { va: 0, size: 0, cpu: null_mut(), kms: 0 },
+            heap: Vec::new(),
+            shaders: HashMap::new(),
+            stream: Vec::with_capacity(IB_DWORDS),
+            work: false,
+            emitted: Default::default(),
+            shadow: Default::default(),
+            sticky: BTreeMap::new(),
+            reader: None,
+            launched_at_flush: 0,
+            launch_limit: std::env::var("NEO_DIRECT_LAUNCHES_PER_SUBMIT")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(512),
+            run: None,
+            stats: Stats::default(),
+            trace: std::env::var_os("NEO_DIRECT_TRACE").is_some(),
+        };
+        direct.ib = direct.alloc((IB_DWORDS * 4) as u64)?;
+        direct.marker = direct.alloc(PAGE)?;
+        Ok(direct)
+    }
+
+    fn alloc(&mut self, size: u64) -> Result<OwnBo, String> {
+        let size = size.next_multiple_of(PAGE);
+        let mut request = BoAllocRequest {
+            alloc_size: size,
+            phys_alignment: PAGE,
+            preferred_heap: DOMAIN_GTT,
+            flags: CREATE_CPU_ACCESS,
+        };
+        let mut bo = null_mut();
+        check(unsafe { amdgpu_bo_alloc(self.dev, &mut request, &mut bo) }, "bo alloc")?;
+        let (mut va, mut handle) = (0u64, null_mut());
+        check(
+            unsafe { amdgpu_va_range_alloc(self.dev, 0, size, 1 << 16, 0, &mut va, &mut handle, 0) },
+            "bo VA alloc",
+        )?;
+        if va < GUEST_HI && va + size > GUEST_LO {
+            return Err(format!("own buffer landed in the guest window at {va:#x}"));
+        }
+        check(unsafe { amdgpu_bo_va_op(bo, 0, size, va, VM_RWX, VA_OP_MAP) }, "bo VA map")?;
+        let mut cpu = null_mut();
+        check(unsafe { amdgpu_bo_cpu_map(bo, &mut cpu) }, "bo cpu map")?;
+        let mut kms = 0;
+        check(unsafe { amdgpu_bo_export(bo, 1, &mut kms) }, "bo export")?;
+        unsafe { std::ptr::write_bytes(cpu.cast::<u8>(), 0, size as usize) };
+        Ok(OwnBo { va, size, cpu: cpu.cast(), kms })
+    }
+
+    fn gem_va(&self, handle: u32, operation: u32, flags: u64, va: u64, size: u64) -> Result<(), String> {
+        let mut args = GemVa {
+            handle,
+            _pad: 0,
+            operation,
+            flags: flags as u32,
+            va_address: va,
+            offset_in_bo: 0,
+            map_size: size,
+        };
+        check(
+            unsafe {
+                drmCommandWriteRead(
+                    self.fd,
+                    DRM_AMDGPU_GEM_VA,
+                    (&raw mut args).cast(),
+                    size_of::<GemVa>() as c_ulong,
+                )
+            },
+            "guest VA op",
+        )
+    }
+
+    /// Makes exactly these committed guest ranges visible to the GPU at their own addresses.
+    /// Every other address in the guest window reads zero and discards writes.
+    ///
+    /// # Safety
+    /// Each range must stay mapped read-write in this process until a later call drops it.
+    pub unsafe fn sync_memory(&mut self, ranges: &[(u64, u64)]) -> Result<(), String> {
+        // Commands not yet submitted run with the mapping current at their submission.
+        let mut wanted = BTreeMap::new();
+        for &(start, size) in ranges {
+            let end = start + size;
+            if start < GUEST_LO || end > GUEST_HI || start % PAGE != 0 || size % PAGE != 0 {
+                continue;
+            }
+            let mut at = start;
+            while at < end {
+                let stop = end.min((at / CHUNK + 1) * CHUNK);
+                wanted.insert(at, stop - at);
+                at = stop;
+            }
+        }
+        let stale: Vec<u64> = self
+            .guest
+            .iter()
+            .filter(|&(va, &(size, _))| wanted.get(va) != Some(&size))
+            .map(|(&va, _)| va)
+            .collect();
+        for va in stale {
+            let (size, handle) = self.guest.remove(&va).unwrap();
+            self.gem_va(0, VA_OP_REPLACE, VM_PRT, va, size)?;
+            let mut close = GemClose { handle, pad: 0 };
+            unsafe { drmIoctl(self.fd, DRM_IOCTL_GEM_CLOSE, (&raw mut close).cast()) };
+        }
+        let mut failed = 0u64;
+        for (&va, &size) in &wanted {
+            if self.guest.contains_key(&va) {
+                continue;
+            }
+            let mut args = GemUserptr { addr: va, size, flags: USERPTR_REGISTER, handle: 0 };
+            let r = unsafe {
+                drmCommandWriteRead(
+                    self.fd,
+                    DRM_AMDGPU_GEM_USERPTR,
+                    (&raw mut args).cast(),
+                    size_of::<GemUserptr>() as c_ulong,
+                )
+            };
+            if r != 0 {
+                failed += size;
+                if self.trace {
+                    eprintln!("direct: userptr {va:#x}+{size:#x} failed: {r}");
+                }
+                continue;
+            }
+            if let Err(error) = self.gem_va(args.handle, VA_OP_REPLACE, VM_RWX, va, size) {
+                let mut close = GemClose { handle: args.handle, pad: 0 };
+                unsafe { drmIoctl(self.fd, DRM_IOCTL_GEM_CLOSE, (&raw mut close).cast()) };
+                return Err(format!("{error} at {va:#x}+{size:#x}"));
+            }
+            self.guest.insert(va, (size, args.handle));
+        }
+        self.stats.guest_buffers = self.guest.len() as u64;
+        self.stats.guest_bytes = self.guest.values().map(|&(size, _)| size).sum();
+        if failed != 0 && self.trace {
+            eprintln!("direct: {failed:#x} guest bytes could not be wrapped");
+        }
+        Ok(())
+    }
+
+    /// From now on every submission runs with all writable host mappings inside the guest window
+    /// wrapped, as the host has them at that moment.
+    pub fn follow_host_memory(&mut self) {
+        self.follow_host = true;
+    }
+
+    /// `hold` keeps the host's mappings from changing until `release`, when it returns true.
+    /// Both run around each submission, which the kernel refuses if a wrapped mapping changes
+    /// while it pins guest memory.
+    pub fn set_memory_guard(&mut self, hold: unsafe extern "C" fn() -> bool, release: unsafe extern "C" fn()) {
+        self.guard = Some((hold, release));
+    }
+
+    /// Wraps every writable host mapping inside the guest window.
+    ///
+    /// # Safety
+    /// Those mappings must stay guest memory that the GPU may read and write.
+    pub unsafe fn sync_host_memory(&mut self) -> Result<(), String> {
+        let maps = std::fs::read_to_string("/proc/self/maps").map_err(|e| format!("/proc/self/maps: {e}"))?;
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for line in maps.lines() {
+            let mut fields = line.split(' ');
+            let (Some(span), Some(access)) = (fields.next(), fields.next()) else { continue };
+            let Some((lo, hi)) = span.split_once('-') else { continue };
+            let (Ok(lo), Ok(hi)) = (u64::from_str_radix(lo, 16), u64::from_str_radix(hi, 16)) else { continue };
+            if !access.starts_with("rw") || lo < GUEST_LO || hi > GUEST_HI {
+                continue;
+            }
+            match ranges.last_mut() {
+                Some((start, size)) if *start + *size == lo => *size += hi - lo,
+                _ => ranges.push((lo, hi - lo)),
+            }
+        }
+        // Pinning allocates whatever the host has not touched yet: refuse a window that could not
+        // fit in memory rather than exhaust the machine.
+        let bytes: u64 = ranges.iter().map(|&(_, size)| size).sum();
+        let limit = std::env::var("NEO_DIRECT_MAX_GUEST_GIB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(20) << 30;
+        if bytes > limit {
+            return Err(format!("{} MiB of writable guest memory exceeds the {} MiB limit", bytes >> 20, limit >> 20));
+        }
+        unsafe { self.sync_memory(&ranges) }
+    }
+
+    /// Wraps host memory for the GPU. `validate` makes the kernel pin it once now, which fails
+    /// where the memory is not there or cannot be written.
+    fn userptr(&self, va: u64, size: u64, validate: bool) -> Option<u32> {
+        let flags = USERPTR_REGISTER | if validate { USERPTR_VALIDATE } else { 0 };
+        let mut args = GemUserptr { addr: va, size, flags, handle: 0 };
+        let r = unsafe {
+            drmCommandWriteRead(
+                self.fd,
+                DRM_AMDGPU_GEM_USERPTR,
+                (&raw mut args).cast(),
+                size_of::<GemUserptr>() as c_ulong,
+            )
+        };
+        (r == 0).then_some(args.handle)
+    }
+
+    fn close(&self, handle: u32) {
+        let mut close = GemClose { handle, pad: 0 };
+        unsafe { drmIoctl(self.fd, DRM_IOCTL_GEM_CLOSE, (&raw mut close).cast()) };
+    }
+
+    /// Wraps as much of a range as the kernel can pin, halving it around what it cannot.
+    fn wrap_valid(&mut self, va: u64, size: u64, dropped: &mut Vec<(u64, u64)>) {
+        if let Some(handle) = self.userptr(va, size, true) {
+            if self.gem_va(handle, VA_OP_REPLACE, VM_RWX, va, size).is_ok() {
+                self.guest.insert(va, (size, handle));
+                return;
+            }
+            self.close(handle);
+        }
+        if size <= 4 * PAGE {
+            match dropped.last_mut() {
+                Some((start, bytes)) if *start + *bytes == va => *bytes += size,
+                _ => dropped.push((va, size)),
+            }
+            return;
+        }
+        let half = (size / 2).next_multiple_of(PAGE);
+        self.wrap_valid(va, half, dropped);
+        self.wrap_valid(va + half, size - half, dropped);
+    }
+
+    /// Finds the wrapped guest memory that the kernel can no longer pin and leaves it out, so the
+    /// GPU reads zero there. Returns the number of buffers it had to wrap again.
+    fn repair_guest(&mut self) -> u64 {
+        let chunks: Vec<(u64, u64, u32)> = self.guest.iter().map(|(&va, &(size, handle))| (va, size, handle)).collect();
+        let mut dropped = Vec::new();
+        let mut rewrapped = 0u64;
+        for (va, size, handle) in chunks {
+            if let Some(probe) = self.userptr(va, size, true) {
+                self.close(probe);
+                continue;
+            }
+            rewrapped += 1;
+            self.guest.remove(&va);
+            let _ = self.gem_va(0, VA_OP_REPLACE, VM_PRT, va, size);
+            self.close(handle);
+            self.wrap_valid(va, size, &mut dropped);
+        }
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+        for &(va, size) in dropped.iter().take(16) {
+            let host: Vec<&str> = maps
+                .lines()
+                .filter(|line| {
+                    let mut ends = line.split(' ').next().unwrap_or("").split('-');
+                    let lo = u64::from_str_radix(ends.next().unwrap_or(""), 16).unwrap_or(u64::MAX);
+                    let hi = u64::from_str_radix(ends.next().unwrap_or(""), 16).unwrap_or(0);
+                    lo < va + size && hi > va
+                })
+                .take(4)
+                .collect();
+            eprintln!("direct: guest memory {va:#x}+{size:#x} cannot be pinned and is left out; host mappings: {host:?}");
+        }
+        self.stats.guest_buffers = self.guest.len() as u64;
+        self.stats.guest_bytes = self.guest.values().map(|&(size, _)| size).sum();
+        rewrapped
+    }
+
+    fn place_code(&mut self, code: &[u32]) -> Result<u64, String> {
+        let bytes = (code.len() as u64 * 4 + 256).next_multiple_of(256);
+        if bytes > HEAP_BYTES {
+            return Err("program exceeds the code heap".into());
+        }
+        if self.heap.last().is_none_or(|(bo, used)| used + bytes > bo.size) {
+            let bo = self.alloc(HEAP_BYTES)?;
+            self.heap.push((bo, 0));
+        }
+        let (bo, used) = self.heap.last_mut().unwrap();
+        let va = bo.va + *used;
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), bo.cpu.add(*used as usize).cast::<u32>(), code.len());
+        }
+        *used += bytes;
+        Ok(va)
+    }
+
+    fn program(&mut self, program: &Program<'_>) -> Result<(u64, u32), String> {
+        let key = (program.guest_va, program.hash);
+        if !self.shaders.contains_key(&key) {
+            let lowered = rdna2::lower_permissive(program.code).and_then(|lowered| {
+                let va = self.place_code(&lowered.code)?;
+                Ok(Lowered { va, vgprs: lowered.vgprs })
+            });
+            if let Err(error) = &lowered {
+                eprintln!(
+                    "direct: program {:016x} at {:#x} ({} dwords) does not lower: {error}",
+                    program.hash,
+                    program.guest_va,
+                    program.code.len()
+                );
+            }
+            self.stats.lowered += 1;
+            self.shaders.insert(key, lowered);
+        }
+        match &self.shaders[&key] {
+            Ok(lowered) => Ok((lowered.va, lowered.vgprs)),
+            Err(error) => Err(format!("program {:016x}: {error}", program.hash)),
+        }
+    }
+
+    fn set(&mut self, bank: usize, offset: u32, value: u32) {
+        if bank == BANK_CONTEXT && (offset == CX_DB_RMI_L2_CACHE_CONTROL || offset == CX_CB_RMI_GL2_CACHE_CONTROL) {
+            return;
+        }
+        self.shadow[bank].insert(offset, value);
+        self.emit(bank, offset, value);
+    }
+
+    fn emit(&mut self, bank: usize, offset: u32, value: u32) {
+        let value = host_value(bank, offset, value);
+        if self.emitted[bank].insert(offset, value) == Some(value) {
+            return;
+        }
+        let op = [IT_SET_CONTEXT_REG, IT_SET_SH_REG, IT_SET_UCONFIG_REG][bank];
+        // Extend the previous packet when this register directly follows its last one.
+        if let Some((start, run_bank, first)) = self.run {
+            let count = self.stream.len() - start - 2;
+            if run_bank == bank && first + count as u32 == offset && count < 0x1000 {
+                self.stream.push(value);
+                self.stream[start] = pkt3(op, count + 2, false);
+                return;
+            }
+        }
+        self.run = Some((self.stream.len(), bank, offset));
+        self.stream.extend([pkt3(op, 2, false), offset, value]);
+    }
+
+    fn raw(&mut self, words: &[u32]) {
+        self.run = None;
+        self.stream.extend_from_slice(words);
+    }
+
+    fn set_sh_indexed(&mut self, offset: u32, index: u32, value: u32) {
+        self.raw(&[pkt3(IT_SET_SH_REG_INDEX, 2, false), offset | index << 28, value]);
+    }
+
+    fn room(&mut self, dwords: usize) -> Result<(), String> {
+        // The kernel gives one submission a few seconds before it resets the GPU, so a long
+        // stretch of launches goes out in several.
+        let launched = self.stats.draws + self.stats.dispatches - self.launched_at_flush;
+        if self.stream.len() + dwords + 64 > IB_DWORDS || launched >= self.launch_limit {
+            self.flush()?;
+        }
+        if self.stream.is_empty() {
+            self.begin();
+        }
+        Ok(())
+    }
+
+    /// Starts an indirect buffer from the context's clear state and the allocation limits that
+    /// belong to this GPU, not to the guest.
+    fn begin(&mut self) {
+        self.emitted = Default::default();
+        self.raw(&[0xc001_2800, 0x8000_0000, 0x8000_0000]); // CONTEXT_CONTROL
+        self.raw(&[0xc000_1200, 0]); // CLEAR_STATE
+        // CU enable masks and wave limits for each stage, in the form the kernel masks.
+        self.raw(&[pkt3(IT_SET_SH_REG, 2, false), 0x007, 0x003f_0003]);
+        self.raw(&[pkt3(IT_SET_SH_REG, 2, false), 0x001, 0]);
+        self.raw(&[pkt3(IT_SET_SH_REG, 2, false), 0x041, 0x0000_ffff]);
+        self.raw(&[pkt3(IT_SET_SH_REG, 2, false), 0x101, 0x0000_ffff]);
+        self.raw(&[pkt3(IT_SET_SH_REG, 2, false), 0x107, 0xffff_003f]);
+        self.set_sh_indexed(0x046, 3, 0x003f_ffff);
+        self.set_sh_indexed(0x087, 3, 0x003f_ffff);
+        self.set_sh_indexed(0x081, 3, 0x0000_ffff);
+        self.raw(&[pkt3(IT_SET_SH_REG, 3, false), SH_COMPUTE_STATIC_THREAD_MGMT_SE0, u32::MAX, 0]);
+        self.raw(&[pkt3(IT_SET_SH_REG, 3, false), SH_COMPUTE_STATIC_THREAD_MGMT_SE2, 0, 0]);
+        self.raw(&[pkt3(IT_SET_SH_REG, 2, false), SH_COMPUTE_RESOURCE_LIMITS, 0]);
+        self.raw(&[pkt3(IT_SET_SH_REG, 2, false), SH_COMPUTE_TMPRING_SIZE, 0]);
+        self.raw(&[pkt3(IT_SET_SH_REG, 2, false), SH_COMPUTE_PGM_RSRC3, 0]);
+        // What a desktop driver programs once per context (taken from a RADV trace on this GPU).
+        // The guest's own values, replayed next, replace all but the cache policies.
+        for &(bank, offset, value) in HOST_DEFAULTS {
+            self.emit(bank, offset, value);
+        }
+        for bank in 0..3 {
+            let values: Vec<(u32, u32)> = self.shadow[bank].iter().map(|(&offset, &value)| (offset, value)).collect();
+            for (offset, value) in values {
+                self.emit(bank, offset, value);
+            }
+        }
+        let packets: Vec<Vec<u32>> = self.sticky.values().cloned().collect();
+        for packet in packets {
+            self.raw(&packet);
+        }
+        self.sync();
+    }
+
+    /// One guest register write, passed through.
+    pub fn set_reg(&mut self, bank: usize, offset: u32, value: u32) -> Result<(), String> {
+        if bank > BANK_UCONFIG {
+            return Err(format!("register bank {bank} does not exist"));
+        }
+        self.room(8)?;
+        self.set(bank, offset, value);
+        Ok(())
+    }
+
+    /// A packet whose effect is state that later launches use. The latest one per key is kept.
+    pub fn sticky(&mut self, key: u32, words: &[u32]) -> Result<(), String> {
+        self.room(words.len() + 8)?;
+        self.sticky.insert(key, words.to_vec());
+        self.raw(words);
+        Ok(())
+    }
+
+    /// A guest packet passed through as it is. `work` marks one that launches GPU work.
+    pub fn packet(&mut self, words: &[u32], work: bool) -> Result<(), String> {
+        self.room(words.len() + 8)?;
+        self.raw(words);
+        if work {
+            self.work = true;
+            self.stats.draws += 1;
+        }
+        Ok(())
+    }
+
+    /// Points a stage at the re-encoded form of a guest program. `rsrc1` is the guest's value.
+    pub fn bind(&mut self, program: &Program<'_>, rsrc1: u32) -> Result<(), String> {
+        let (va, vgprs) = self.program(program)?;
+        self.room(24)?;
+        self.set(BANK_SH, program.pgm_lo, (va >> 8) as u32);
+        self.set(BANK_SH, program.pgm_lo + 1, (va >> 40) as u32);
+        self.set(BANK_SH, rsrc1_of(program.pgm_lo), with_vgprs(rsrc1, vgprs, program.wave32));
+        Ok(())
+    }
+
+    /// The guest reset its queue: registers return to the cleared state.
+    pub fn reset_state(&mut self) {
+        self.shadow = Default::default();
+        self.sticky.clear();
+        if !self.stream.is_empty() {
+            self.sync();
+            self.begin();
+        }
+    }
+
+    /// Orders everything emitted so far before what follows: outstanding shaders finish, color
+    /// and depth metadata is written out and every cache level is invalidated.
+    pub fn sync(&mut self) {
+        if self.stream.is_empty() {
+            return;
+        }
+        self.raw(&[
+            0xc000_4600,
+            0x407, // CS_PARTIAL_FLUSH
+            0xc000_4600,
+            0x410, // PS_PARTIAL_FLUSH
+            0xc000_4600,
+            0x2e, // FLUSH_AND_INV_CB_META
+            0xc000_4600,
+            0x2c, // FLUSH_AND_INV_DB_META
+            0xc006_5800, // ACQUIRE_MEM over the whole address space
+            0,
+            0xffff_ffff,
+            0x01ff_ffff,
+            0,
+            0,
+            10,
+            0x0000_c3b1,
+        ]);
+    }
+
+    fn bind_programs(&mut self, programs: &[Program<'_>]) -> Result<Vec<(u32, u32, u32, bool)>, String> {
+        programs
+            .iter()
+            .map(|program| {
+                let (va, vgprs) = self.program(program)?;
+                Ok((program.pgm_lo, (va >> 8) as u32, vgprs | ((va >> 40) as u32) << 16, program.wave32))
+            })
+            .collect()
+    }
+
+    pub fn draw(&mut self, draw: &Draw<'_>) -> Result<(), String> {
+        let bound = self.bind_programs(draw.programs)?;
+        self.room(2 * (draw.context.len() + draw.shader.len() + draw.uconfig.len()) + 64)?;
+        for reg in draw.context {
+            self.set(BANK_CONTEXT, reg.offset, reg.value);
+        }
+        for reg in draw.shader {
+            if !sh_allowed(reg.offset) {
+                continue;
+            }
+            let mut value = reg.value;
+            for &(pgm_lo, lo, packed, wave32) in &bound {
+                if reg.offset == pgm_lo {
+                    value = lo;
+                } else if reg.offset == pgm_lo + 1 {
+                    value = packed >> 16;
+                } else if reg.offset == rsrc1_of(pgm_lo) {
+                    value = with_vgprs(value, packed & 0xffff, wave32);
+                }
+            }
+            self.set(BANK_SH, reg.offset, value);
+        }
+        for &(pgm_lo, lo, packed, _) in &bound {
+            self.set(BANK_SH, pgm_lo, lo);
+            self.set(BANK_SH, pgm_lo + 1, packed >> 16);
+        }
+        for reg in draw.uconfig {
+            if uconfig_allowed(reg.offset) {
+                self.set(BANK_UCONFIG, reg.offset, reg.value);
+            }
+        }
+        self.raw(&[
+            pkt3(IT_SET_UCONFIG_REG_INDEX, 2, false),
+            UC_VGT_PRIMITIVE_TYPE | 1 << 28,
+            draw.primitive_type,
+        ]);
+        let indexed = matches!(draw.launch, Launch::Indexed { .. } | Launch::IndexedIndirect { .. });
+        if indexed {
+            self.raw(&[
+                pkt3(IT_SET_UCONFIG_REG_INDEX, 2, false),
+                UC_VGT_INDEX_TYPE | 2 << 28,
+                draw.index_type,
+            ]);
+        }
+        self.raw(&[pkt3(IT_NUM_INSTANCES, 1, false), draw.instances.max(1)]);
+        match draw.launch {
+            Launch::Auto { vertices } => {
+                self.raw(&[pkt3(IT_DRAW_INDEX_AUTO, 2, false), vertices, draw.initiator]);
+            }
+            Launch::Indexed { index_va, max_indices, count } => {
+                self.raw(&[
+                    pkt3(IT_DRAW_INDEX_2, 5, false),
+                    max_indices,
+                    index_va as u32,
+                    (index_va >> 32) as u32,
+                    count,
+                    draw.initiator,
+                ]);
+            }
+            Launch::Indirect { base, body } => {
+                self.raw(&[pkt3(IT_SET_BASE, 3, false), 1, base as u32, (base >> 32) as u32]);
+                self.raw(&[pkt3(IT_DRAW_INDIRECT, 4, false), body[0], body[1], body[2], body[3]]);
+            }
+            Launch::IndexedIndirect { base, body, index_va, max_indices } => {
+                self.raw(&[pkt3(IT_INDEX_BASE, 2, false), index_va as u32, (index_va >> 32) as u32]);
+                self.raw(&[pkt3(IT_INDEX_BUFFER_SIZE, 1, false), max_indices]);
+                self.raw(&[pkt3(IT_SET_BASE, 3, false), 1, base as u32, (base >> 32) as u32]);
+                self.raw(&[pkt3(IT_DRAW_INDEX_INDIRECT, 4, false), body[0], body[1], body[2], body[3]]);
+            }
+        }
+        self.work = true;
+        self.stats.draws += 1;
+        Ok(())
+    }
+
+    pub fn dispatch(&mut self, dispatch: &Dispatch<'_>) -> Result<(), String> {
+        let (va, vgprs) = self.program(&dispatch.program)?;
+        self.room(96)?;
+        for axis in 0..3 {
+            self.set(BANK_SH, SH_COMPUTE_START_X + axis as u32, dispatch.start[axis]);
+        }
+        for axis in 0..3 {
+            self.set(BANK_SH, SH_COMPUTE_NUM_THREAD_X + axis as u32, dispatch.threads[axis]);
+        }
+        self.set(BANK_SH, SH_COMPUTE_PGM_LO, (va >> 8) as u32);
+        self.set(BANK_SH, SH_COMPUTE_PGM_LO + 1, (va >> 40) as u32);
+        self.set(
+            BANK_SH,
+            SH_COMPUTE_PGM_RSRC1,
+            with_vgprs(dispatch.rsrc1, vgprs, dispatch.program.wave32),
+        );
+        self.set(BANK_SH, SH_COMPUTE_PGM_RSRC1 + 1, dispatch.rsrc2);
+        for reg in dispatch.user {
+            if reg.offset < 16 {
+                self.set(BANK_SH, SH_COMPUTE_USER_DATA_0 + reg.offset, reg.value);
+            }
+        }
+        match dispatch.launch {
+            ComputeLaunch::Direct { counts, initiator } => {
+                self.raw(&[pkt3(IT_DISPATCH_DIRECT, 4, true), counts[0], counts[1], counts[2], initiator]);
+            }
+            ComputeLaunch::Indirect { args_va, initiator } => {
+                self.raw(&[pkt3(IT_SET_BASE, 3, true), 1, args_va as u32, (args_va >> 32) as u32]);
+                self.raw(&[pkt3(IT_DISPATCH_INDIRECT, 2, true), 0, initiator]);
+            }
+        }
+        self.work = true;
+        self.stats.dispatches += 1;
+        Ok(())
+    }
+
+    /// Writes words to GPU memory in command order. The caller orders it after earlier work
+    /// with `sync` when that work must be complete first.
+    pub fn write_words(&mut self, va: u64, words: &[u32]) -> Result<(), String> {
+        for (index, chunk) in words.chunks(0x1000).enumerate() {
+            self.room(chunk.len() + 8)?;
+            let at = va + (index * 0x1000 * 4) as u64;
+            // WRITE_DATA to memory with write confirmation, on the ME.
+            self.raw(&[pkt3(IT_WRITE_DATA, 3 + chunk.len(), false), (5 << 8) | (1 << 20) | (1 << 30), at as u32, (at >> 32) as u32]);
+            self.raw(chunk);
+        }
+        self.work = true;
+        Ok(())
+    }
+
+    /// Copies GPU memory in command order, after all earlier work and before all later work.
+    pub fn copy(&mut self, source: u64, target: u64, bytes: u64) -> Result<(), String> {
+        const STEP: u64 = 1 << 20;
+        let mut done = 0;
+        while done < bytes {
+            let count = (bytes - done).min(STEP);
+            self.room(64)?;
+            if done == 0 {
+                self.sync();
+            }
+            let (from, to) = (source + done, target + done);
+            // DMA_DATA, address to address, synchronized with the command stream.
+            self.raw(&[
+                pkt3(IT_DMA_DATA, 6, false),
+                1 << 31,
+                from as u32,
+                (from >> 32) as u32,
+                to as u32,
+                (to >> 32) as u32,
+                count as u32,
+            ]);
+            done += count;
+        }
+        self.work = true;
+        Ok(())
+    }
+
+    /// Runs everything emitted so far and returns once its effects are in guest memory.
+    pub fn flush(&mut self) -> Result<(), String> {
+        if !self.work {
+            self.stream.clear();
+            self.run = None;
+            return Ok(());
+        }
+        self.sync();
+        let (lo, hi) = (self.marker.va as u32, (self.marker.va >> 32) as u32);
+        self.raw(&[
+            0xc006_4900, // RELEASE_MEM: bottom of pipe, GL2 writeback, 32-bit marker
+            0x0070_3514,
+            0x2300_0000,
+            lo,
+            hi,
+            FENCE_MARKER,
+            0,
+            0,
+            0xc005_3c00, // WAIT_REG_MEM on the marker
+            0x13,
+            lo,
+            hi,
+            FENCE_MARKER,
+            u32::MAX,
+            4,
+            0xc000_4200, // PFP_SYNC_ME
+            0,
+        ]);
+        if let Err(error) = well_formed(&self.stream) {
+            self.stream.clear();
+            self.run = None;
+            self.work = false;
+            return Err(error);
+        }
+        while self.stream.len() % 8 != 0 {
+            self.stream.push(0xffff_1000);
+        }
+        let _ = IT_NOP;
+        let dwords = self.stream.len();
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.stream.as_ptr(), self.ib.cpu.cast::<u32>(), dwords);
+            self.marker.cpu.cast::<u32>().write_volatile(0);
+        }
+        self.stream.clear();
+        self.run = None;
+        self.work = false;
+        self.launched_at_flush = self.stats.draws + self.stats.dispatches;
+
+        let ib = CsChunkIb {
+            _pad: 0,
+            flags: 0,
+            va_start: self.ib.va,
+            ib_bytes: (dwords * 4) as u32,
+            ip_type: IP_GFX,
+            ip_instance: 0,
+            ring: 0,
+        };
+        let mut seq = 0;
+        let mut started = Instant::now();
+        let mut r = 0;
+        let mut buffers = 0;
+        let mut repaired = false;
+        for attempt in 0..8 {
+            // The owner of the mappings may itself be waiting for this submission, so the hold is
+            // only tried for a while; without it a changed mapping costs another attempt.
+            let mut held = false;
+            if let Some((hold, _)) = self.guard {
+                let deadline = Instant::now() + Duration::from_millis(20);
+                loop {
+                    held = unsafe { hold() };
+                    if held || Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+            }
+            let guard = self.guard;
+            let release = move |held: bool| {
+                if let (true, Some((_, release))) = (held, guard) {
+                    unsafe { release() };
+                }
+            };
+            if self.follow_host && !repaired {
+                if let Err(error) = unsafe { self.sync_host_memory() } {
+                    release(held);
+                    return Err(error);
+                }
+            }
+            let mut entries = vec![
+                BoListEntry { bo_handle: self.ib.kms, bo_priority: 0 },
+                BoListEntry { bo_handle: self.marker.kms, bo_priority: 0 },
+            ];
+            entries.extend(self.own.iter().map(|bo| BoListEntry { bo_handle: bo.kms, bo_priority: 0 }));
+            entries.extend(self.heap.iter().map(|(bo, _)| BoListEntry { bo_handle: bo.kms, bo_priority: 0 }));
+            entries.extend(self.guest.values().map(|&(_, handle)| BoListEntry { bo_handle: handle, bo_priority: 0 }));
+            buffers = entries.len();
+            let mut list = 0;
+            if let Err(error) = check(
+                unsafe { amdgpu_bo_list_create_raw(self.dev, entries.len() as u32, entries.as_ptr(), &mut list) },
+                "bo list",
+            ) {
+                release(held);
+                return Err(error);
+            }
+            let mut chunk = CsChunk { chunk_id: CHUNK_ID_IB, length_dw: 8, chunk_data: &raw const ib as u64 };
+            started = Instant::now();
+            r = unsafe { amdgpu_cs_submit_raw2(self.dev, self.ctx, list, 1, &mut chunk, &mut seq) };
+            unsafe { amdgpu_bo_list_destroy_raw(self.dev, list) };
+            release(held);
+            // The kernel pins all wrapped guest memory at each submission and refuses the whole
+            // submission when part of it went away or lost write access since it was wrapped.
+            if r != -14 {
+                break;
+            }
+            // While the host's mappings are followed, they may simply have changed under the
+            // submission: the next attempt reads them again.
+            if !self.follow_host || attempt >= 5 {
+                if repaired {
+                    break;
+                }
+                self.repair_guest();
+                repaired = true;
+            }
+        }
+        check(r, "cs submit")?;
+        let submitted = started.elapsed();
+        let mut fence = CsFence { context: self.ctx, ip_type: IP_GFX, ip_instance: 0, ring: 0, fence: seq };
+        let mut expired = 0;
+        let timeout = Duration::from_secs(120).as_nanos() as u64;
+        check(
+            unsafe { amdgpu_cs_query_fence_status(&mut fence, timeout, 0, &mut expired) },
+            "fence wait",
+        )?;
+        let elapsed = started.elapsed();
+        self.stats.submits += 1;
+        self.stats.gpu_ns += elapsed.as_nanos() as u64;
+        let mut reset = 0u64;
+        unsafe { amdgpu_cs_query_reset_state2(self.ctx, &mut reset) };
+        let marker = unsafe { self.marker.cpu.cast::<u32>().read_volatile() };
+        if self.trace {
+            eprintln!(
+                "direct: submit {} dwords, {} buffers: ioctl {:.1} ms, done {:.1} ms, marker {marker:#x}, reset {reset:#x}",
+                dwords,
+                buffers,
+                submitted.as_secs_f64() * 1e3,
+                elapsed.as_secs_f64() * 1e3
+            );
+        }
+        if expired == 0 {
+            return Err(format!("native submission of {dwords} dwords timed out"));
+        }
+        if reset != 0 || marker != FENCE_MARKER {
+            return Err(format!(
+                "native submission of {dwords} dwords did not complete (marker {marker:#x}, reset flags {reset:#x})"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Runs everything pending, then copies a surface of 32-bit elements out in row order.
+    /// `sw_mode` is the tile mode number its producer used; the layout is this GPU's own.
+    pub fn read_surface(
+        &mut self,
+        base_va: u64,
+        width: u32,
+        height: u32,
+        sw_mode: u32,
+        out: &mut [u32],
+    ) -> Result<(), String> {
+        if width == 0 || height == 0 || width > 16384 || height > 16384 {
+            return Err(format!("surface of {width}x{height} cannot be read"));
+        }
+        if out.len() < width as usize * height as usize {
+            return Err("surface output is too small".into());
+        }
+        let groups = width.div_ceil(64);
+        let pitch = groups * 64;
+        let bytes = pitch as u64 * height as u64 * 4;
+        if self.reader.is_none_or(|(_, _, output)| self.own[output].size < bytes) {
+            let mut code = vec![0u32; READ_SURFACE.len() / 4];
+            for (word, bytes) in code.iter_mut().zip(READ_SURFACE.chunks_exact(4)) {
+                *word = u32::from_le_bytes(bytes.try_into().unwrap());
+            }
+            let va = match self.reader {
+                Some((va, _, _)) => va,
+                None => self.place_code(&code)?,
+            };
+            let params = self.alloc(PAGE)?;
+            let output = self.alloc(bytes)?;
+            self.own.push(params);
+            self.own.push(output);
+            self.reader = Some((va, self.own.len() - 2, self.own.len() - 1));
+        }
+        let (code_va, params, output) = self.reader.unwrap();
+        let address = base_va >> 8;
+        let table = [
+            address as u32,
+            ((address >> 32) as u32 & 0xff) | (20 << 20) | (((width - 1) & 3) << 30),
+            ((width - 1) >> 2) | ((height - 1) << 14),
+            0x204 | ((sw_mode & 0x1f) << 20) | (9 << 28),
+            0,
+            7 << 20,
+            0,
+            0,
+            self.own[output].va as u32,
+            (self.own[output].va >> 32) as u32,
+            pitch,
+            0,
+        ];
+        unsafe {
+            std::ptr::copy_nonoverlapping(table.as_ptr(), self.own[params].cpu.cast::<u32>(), table.len());
+        }
+        self.room(96)?;
+        self.sync();
+        for axis in 0..3 {
+            self.set(BANK_SH, SH_COMPUTE_START_X + axis, 0);
+        }
+        self.set(BANK_SH, SH_COMPUTE_NUM_THREAD_X, 64);
+        self.set(BANK_SH, SH_COMPUTE_NUM_THREAD_X + 1, 1);
+        self.set(BANK_SH, SH_COMPUTE_NUM_THREAD_X + 2, 1);
+        self.set(BANK_SH, SH_COMPUTE_PGM_LO, (code_va >> 8) as u32);
+        self.set(BANK_SH, SH_COMPUTE_PGM_LO + 1, (code_va >> 40) as u32);
+        // 16 VGPRs with the default float mode; two user SGPRs and workgroup id X, Y.
+        self.set(BANK_SH, SH_COMPUTE_PGM_RSRC1, 3 | (0xc0 << 12) | (1 << 21) | (1 << 23) | (1 << 30));
+        self.set(BANK_SH, SH_COMPUTE_PGM_RSRC1 + 1, (2 << 1) | (1 << 7) | (1 << 8));
+        self.set(BANK_SH, SH_COMPUTE_USER_DATA_0, self.own[params].va as u32);
+        self.set(BANK_SH, SH_COMPUTE_USER_DATA_0 + 1, (self.own[params].va >> 32) as u32);
+        self.raw(&[pkt3(IT_DISPATCH_DIRECT, 4, true), groups, height, 1, 1]);
+        self.work = true;
+        self.flush()?;
+        let rows = unsafe {
+            std::slice::from_raw_parts(self.own[output].cpu.cast::<u32>(), pitch as usize * height as usize)
+        };
+        for (row, target) in rows.chunks_exact(pitch as usize).zip(out.chunks_exact_mut(width as usize)) {
+            target.copy_from_slice(&row[..width as usize]);
+        }
+        Ok(())
+    }
+
+    /// The last indirect buffer as submitted, for diagnostics.
+    pub fn last_ib(&self, dwords: usize) -> &[u32] {
+        unsafe { std::slice::from_raw_parts(self.ib.cpu.cast::<u32>(), dwords.min(IB_DWORDS)) }
+    }
+}
+
+fn with_vgprs(rsrc1: u32, vgprs: u32, wave32: bool) -> u32 {
+    let granule = if wave32 { 8 } else { 4 };
+    let need = vgprs.max(1).div_ceil(granule) - 1;
+    (rsrc1 & !0x3f) | (rsrc1 & 0x3f).max(need.min(0x3f))
+}
+
+impl Drop for Direct {
+    fn drop(&mut self) {
+        // Closing the DRM file releases every buffer, mapping and context of this device.
+        unsafe { amdgpu_device_deinitialize(self.dev) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guest_compute::FILL_SHADER;
+
+    unsafe extern "C" {
+        fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
+    }
+
+    /// Needs the idle iGPU: `cargo test --lib direct::tests::fill -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn fill_runs_from_guest_memory_at_guest_addresses() {
+        let node = crate::amdgpu::default_render_node().unwrap();
+        let mut direct = Direct::open(&node).unwrap();
+        direct.trace = true;
+        const BASE: u64 = 0x20_0000_0000;
+        const SIZE: u64 = 1 << 20;
+        // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE
+        let mapped = unsafe { mmap(BASE as *mut c_void, SIZE as usize, 3, 0x2 | 0x20 | 0x100000, -1, 0) };
+        assert_eq!(mapped as u64, BASE, "fixed guest mapping");
+        let words = unsafe { std::slice::from_raw_parts_mut(BASE as *mut u32, (SIZE / 4) as usize) };
+        // Program at +0x1000, output at +0x10000.
+        words[0x400..0x400 + FILL_SHADER.len()].copy_from_slice(FILL_SHADER);
+        let output = BASE + 0x10000;
+        unsafe { direct.sync_memory(&[(BASE, SIZE)]).unwrap() };
+        let user = [
+            Reg { offset: 0, value: output as u32 },
+            Reg { offset: 1, value: (output >> 32) as u32 },
+        ];
+        direct
+            .dispatch(&Dispatch {
+                program: Program {
+                    pgm_lo: SH_COMPUTE_PGM_LO,
+                    guest_va: BASE + 0x1000,
+                    hash: 1,
+                    code: FILL_SHADER,
+                    wave32: false,
+                },
+                rsrc1: crate::guest_compute::FILL_RSRC1,
+                rsrc2: crate::guest_compute::FILL_RSRC2,
+                threads: [64, 1, 1],
+                start: [0; 3],
+                user: &user,
+                launch: ComputeLaunch::Direct { counts: [4, 1, 1], initiator: crate::guest_compute::FILL_INITIATOR },
+            })
+            .unwrap();
+        direct.flush().unwrap();
+        let out = &words[0x4000..0x4000 + 256];
+        for (i, &value) in out.iter().enumerate() {
+            assert_eq!(value, 3 * i as u32 + 7, "output {i}");
+        }
+        assert_eq!(words[0x4000 + 256], 0);
+        // Ordered writes and copies land in guest memory.
+        direct.write_words(BASE + 0x30000, &[0x1111_2222, 0x3333_4444, 0x5555_6666]).unwrap();
+        direct.copy(BASE + 0x30000, BASE + 0x31000, 12).unwrap();
+        direct.copy(BASE + 0x10000, BASE + 0x32000, 1024).unwrap();
+        direct.flush().unwrap();
+        assert_eq!(&words[0xc000..0xc003], &[0x1111_2222, 0x3333_4444, 0x5555_6666]);
+        assert_eq!(&words[0xc400..0xc403], &[0x1111_2222, 0x3333_4444, 0x5555_6666]);
+        for i in 0..256 {
+            assert_eq!(words[0xc800 + i], 3 * i as u32 + 7, "copied output {i}");
+        }
+        // A linear 128x16 surface of 32-bit elements at +0x20000 reads back in row order.
+        for i in 0..128 * 16 {
+            words[0x8000 + i] = 0x1000_0000 + i as u32;
+        }
+        let mut rows = vec![0u32; 100 * 16];
+        direct.read_surface(BASE + 0x20000, 100, 16, 0, &mut rows).unwrap();
+        for y in 0..16 {
+            for x in 0..100 {
+                assert_eq!(rows[y * 100 + x], 0x1000_0000 + (y * 128 + x) as u32, "element {x},{y}");
+            }
+        }
+        println!("direct fill: {:?}", direct.stats);
+    }
+}

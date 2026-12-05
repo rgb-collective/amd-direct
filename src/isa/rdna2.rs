@@ -262,16 +262,36 @@ pub(crate) fn lower_gs9302(code: &[u32]) -> Result<Lowered, String> {
     Ok(lowered)
 }
 
+/// Lowers any PS5 program for the direct-drive executor. Adjusted samples become plain samples
+/// without a sampler proof and scalar-source SDWA negations use the general XOR form, so the
+/// result is not audited against a captured sampler table.
+pub fn lower_permissive(code: &[u32]) -> Result<Lowered, String> {
+    lower_inner(code, None, true, true)
+}
+
 fn lower_with_sampler_proof(
     code: &[u32],
     proof: Option<&MeshSamplerProof>,
     gs9302: bool,
 ) -> Result<Lowered, String> {
+    lower_inner(code, proof, gs9302, false)
+}
+
+fn lower_inner(
+    code: &[u32],
+    proof: Option<&MeshSamplerProof>,
+    gs9302: bool,
+    permissive: bool,
+) -> Result<Lowered, String> {
     let (insts, complete) = program_insts(code);
     if !complete {
         return Err("no s_endpgm".into());
     }
-    let image_sample_adjustments = checked_sample_a_sites(&insts, proof)?;
+    let image_sample_adjustments = if permissive {
+        insts.iter().filter(|(_, inst)| is_sample_a(inst)).count()
+    } else {
+        checked_sample_a_sites(&insts, proof)?
+    };
     let end = insts.last().map(|(o, i)| o + i.len_dwords()).unwrap();
     let tail = &code[end..];
     let ps5_vgprs = super::regs::vgpr_count(&insts);
@@ -286,7 +306,7 @@ fn lower_with_sampler_proof(
                 mads += 1;
                 pair.iter().for_each(|p| p.encode(&mut w));
             }
-            None => normalize_single(i, proof.is_some(), gs9302)
+            None => normalize_single(i, proof.is_some() || permissive, gs9302)
                 .as_ref()
                 .unwrap_or(i)
                 .encode(&mut w),
