@@ -477,10 +477,32 @@ impl<'a> TextureUpload<'a> {
     /// Allocates and uploads the native sampler BO. Include its buffer in the draw's BO list.
     pub fn bind<'d>(&self, device: &'d Device) -> Result<NativeTexture<'d>, String> {
         graphics_ring(device)?;
-        let mut buffer = device.alloc(self.bytes.len() as u64, DOMAIN_GTT)?;
+        let buffer = device.alloc_initialized(&self.bytes, DOMAIN_GTT)?;
         let descriptor = self.descriptor_at(buffer.va, buffer.size)?;
-        buffer.try_bytes()?[..self.bytes.len()].copy_from_slice(&self.bytes);
         Ok(NativeTexture { buffer, descriptor })
+    }
+
+    /// Like `bind`, but borrowed texels that are whole pages (a producer's full-resolution
+    /// image) are sampled in place: copying a 3840 x 2160 source into a fresh BO for every draw
+    /// costs more than the draw. The texture therefore borrows this upload.
+    pub fn bind_in_place<'d>(&'d self, device: &'d Device) -> Result<NativeTexture<'d>, String> {
+        graphics_ring(device)?;
+        const PAGE: usize = 4096;
+        const IN_PLACE_BYTES: usize = 1 << 20;
+        if let Cow::Borrowed(bytes) = self.bytes
+            && bytes.len() >= IN_PLACE_BYTES
+            && bytes.len().is_multiple_of(PAGE)
+            && bytes.as_ptr().addr().is_multiple_of(PAGE)
+            && std::env::var_os("NEO_RENDERER_COPY_TARGETS").is_none()
+            // The GPU only reads these pages, and the caller keeps them unchanged while this
+            // upload is borrowed. Memory the driver cannot pin falls back to a copy.
+            && let Ok(buffer) =
+                unsafe { device.wrap_user_anywhere(bytes.as_ptr().cast_mut(), bytes.len() as u64) }
+            && let Ok(descriptor) = self.descriptor_at(buffer.va, buffer.size)
+        {
+            return Ok(NativeTexture { buffer, descriptor });
+        }
+        self.bind(device)
     }
 }
 

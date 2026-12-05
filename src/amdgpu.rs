@@ -255,6 +255,11 @@ pub struct Device {
     pub drm_minor: u32,
     pending: RefCell<Vec<Rc<PendingSubmission>>>,
     teardown: Rc<Cell<bool>>,
+    /// Hardware facts that cannot change while the device is open. Every draw looks its ring up
+    /// again, and each of these queries is an ioctl (the device one reads clocks from the SMU).
+    dev_info: std::cell::OnceCell<[u8; 448]>,
+    ip_counts: RefCell<BTreeMap<u32, u32>>,
+    ip_infos: RefCell<BTreeMap<(u32, u32), IpInfo>>,
 }
 
 impl Device {
@@ -276,6 +281,9 @@ impl Device {
             drm_minor: minor,
             pending: RefCell::default(),
             teardown: Rc::new(Cell::new(false)),
+            dev_info: Default::default(),
+            ip_counts: RefCell::default(),
+            ip_infos: RefCell::default(),
         })
     }
 
@@ -289,11 +297,19 @@ impl Device {
     }
 
     pub fn info(&self) -> Result<DevInfo, String> {
-        let mut raw = [0u8; 448];
-        check(
-            unsafe { amdgpu_query_info(self.dev, INFO_DEV_INFO, 448, raw.as_mut_ptr().cast()) },
-            "dev info",
-        )?;
+        let raw = match self.dev_info.get() {
+            Some(raw) => *raw,
+            None => {
+                let mut raw = [0u8; 448];
+                check(
+                    unsafe {
+                        amdgpu_query_info(self.dev, INFO_DEV_INFO, 448, raw.as_mut_ptr().cast())
+                    },
+                    "dev info",
+                )?;
+                *self.dev_info.get_or_init(|| raw)
+            }
+        };
         let u32_at = |o: usize| u32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
         let u64_at = |o: usize| u64::from_le_bytes(raw[o..o + 8].try_into().unwrap());
         Ok(DevInfo {
@@ -310,20 +326,28 @@ impl Device {
     }
 
     pub fn ip_count(&self, ip: IpType) -> Result<u32, String> {
+        if let Some(&count) = self.ip_counts.borrow().get(&(ip as u32)) {
+            return Ok(count);
+        }
         let mut count = 0;
         check(
             unsafe { amdgpu_query_hw_ip_count(self.dev, ip as u32, &mut count) },
             "hardware IP count",
         )?;
+        self.ip_counts.borrow_mut().insert(ip as u32, count);
         Ok(count)
     }
 
     pub fn ip_info(&self, ip: IpType, instance: u32) -> Result<IpInfo, String> {
+        if let Some(&info) = self.ip_infos.borrow().get(&(ip as u32, instance)) {
+            return Ok(info);
+        }
         let mut info = IpInfo::default();
         check(
             unsafe { amdgpu_query_hw_ip_info(self.dev, ip as u32, instance, &mut info) },
             "hardware IP info",
         )?;
+        self.ip_infos.borrow_mut().insert((ip as u32, instance), info);
         Ok(info)
     }
 
@@ -490,6 +514,24 @@ impl Device {
     /// buffer or a GPU submission owns it. After a timed-out submission the caller must confirm
     /// completion before reclaiming the memory, even if it already dropped the buffer wrapper.
     pub unsafe fn wrap_user(&self, ptr: *mut u8, size: u64, at: u64) -> Result<Buffer<'_>, String> {
+        unsafe { self.wrap_user_at(ptr, size, Some(at)) }
+    }
+
+    /// Like `wrap_user`, but lets the allocator choose the GPU virtual address. The GPU then
+    /// reads and writes the caller's pages directly, so no upload or readback copy is needed.
+    ///
+    /// # Safety
+    /// Same contract as `wrap_user`.
+    pub unsafe fn wrap_user_anywhere(&self, ptr: *mut u8, size: u64) -> Result<Buffer<'_>, String> {
+        unsafe { self.wrap_user_at(ptr, size, None) }
+    }
+
+    unsafe fn wrap_user_at(
+        &self,
+        ptr: *mut u8,
+        size: u64,
+        at: Option<u64>,
+    ) -> Result<Buffer<'_>, String> {
         self.collect_completed()?;
         if page_size(size)? != size || ptr.is_null() || !ptr.addr().is_multiple_of(PAGE as usize) {
             return Err("user buffer must have a page-aligned pointer and size".into());
@@ -501,7 +543,7 @@ impl Device {
         )?;
         let mut storage = BufferStorage::new(self, bo, size);
         storage.cpu = ptr;
-        storage.reserve(Some(at))?;
+        storage.reserve(at)?;
         storage.map_gpu(GpuAccess::ReadWriteExecute)?;
         storage.finish(self)
     }
@@ -876,6 +918,11 @@ impl Buffer<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The address of the CPU view, for callers that must tell wrapped user memory from a copy.
+    pub fn cpu_address(&self) -> usize {
+        self.storage.cpu.addr()
     }
 
     pub fn try_bytes(&mut self) -> Result<&mut [u8], String> {

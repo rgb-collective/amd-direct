@@ -1040,16 +1040,37 @@ pub fn tile_rgba8_render_target_into(
     memory: &mut [u8],
 ) -> Result<(), String> {
     let layout = rgba8_render_target_layout(surface, rgba.len(), memory.len())?;
-    visit_rgba8_render_target_rows(&layout, |row, block, y, xs| {
-        let tiled = &mut memory[block];
-        let (runs, tail) = rgba[row].as_chunks::<16>();
-        for (pixels, &x) in runs.iter().zip(xs) {
-            let at = x ^ y;
-            tiled[at..at + 16].copy_from_slice(pixels);
-        }
-        if !tail.is_empty() {
-            let at = xs[runs.len()] ^ y;
-            tiled[at..at + tail.len()].copy_from_slice(tail);
+    let geometry = Rgba8Rows::new(&layout);
+    let tile_bands = |first_band: usize, memory: &mut [u8]| {
+        let base = first_band * geometry.band_bytes();
+        let bands = first_band..first_band + memory.len().div_ceil(geometry.band_bytes());
+        geometry.visit(bands, |row, block, y, xs| {
+            let tiled = &mut memory[block.start - base..block.end - base];
+            let (runs, tail) = rgba[row].as_chunks::<16>();
+            for (pixels, &x) in runs.iter().zip(xs) {
+                let at = x ^ y;
+                tiled[at..at + 16].copy_from_slice(pixels);
+            }
+            if !tail.is_empty() {
+                let at = xs[runs.len()] ^ y;
+                tiled[at..at + tail.len()].copy_from_slice(tail);
+            }
+        });
+    };
+    let bands = geometry.bands();
+    let workers = tile_workers(memory.len(), bands);
+    if workers < 2 {
+        tile_bands(0, memory);
+        return Ok(());
+    }
+    let per_worker = bands.div_ceil(workers);
+    std::thread::scope(|scope| {
+        for (index, part) in memory
+            .chunks_mut(per_worker * geometry.band_bytes())
+            .enumerate()
+        {
+            let tile_bands = &tile_bands;
+            scope.spawn(move || tile_bands(index * per_worker, part));
         }
     });
     Ok(())
@@ -1063,51 +1084,132 @@ pub fn detile_rgba8_render_target_into(
     rgba: &mut [std::mem::MaybeUninit<u8>],
 ) -> Result<(), String> {
     let layout = rgba8_render_target_layout(surface, rgba.len(), memory.len())?;
-    visit_rgba8_render_target_rows(&layout, |row, block, y, xs| {
-        let tiled = &memory[block];
-        let (runs, tail) = rgba[row].as_chunks_mut::<16>();
-        for (pixels, &x) in runs.iter_mut().zip(xs) {
-            let at = x ^ y;
-            pixels.write_copy_of_slice(&tiled[at..at + 16]);
-        }
-        if !tail.is_empty() {
-            let at = xs[runs.len()] ^ y;
-            tail.write_copy_of_slice(&tiled[at..at + tail.len()]);
+    let geometry = Rgba8Rows::new(&layout);
+    let band_rows_bytes = geometry.block_height * geometry.row_bytes;
+    let detile_bands = |first_band: usize, rgba: &mut [std::mem::MaybeUninit<u8>]| {
+        let base = first_band * band_rows_bytes;
+        let bands = first_band..first_band + rgba.len().div_ceil(band_rows_bytes);
+        geometry.visit(bands, |row, block, y, xs| {
+            let tiled = &memory[block];
+            let (runs, tail) = rgba[row.start - base..row.end - base].as_chunks_mut::<16>();
+            for (pixels, &x) in runs.iter_mut().zip(xs) {
+                let at = x ^ y;
+                pixels.write_copy_of_slice(&tiled[at..at + 16]);
+            }
+            if !tail.is_empty() {
+                let at = xs[runs.len()] ^ y;
+                tail.write_copy_of_slice(&tiled[at..at + tail.len()]);
+            }
+        });
+    };
+    let bands = geometry.bands();
+    let workers = tile_workers(memory.len(), bands);
+    if workers < 2 {
+        detile_bands(0, rgba);
+        return Ok(());
+    }
+    let per_worker = bands.div_ceil(workers);
+    std::thread::scope(|scope| {
+        for (index, part) in rgba.chunks_mut(per_worker * band_rows_bytes).enumerate() {
+            let detile_bands = &detile_bands;
+            scope.spawn(move || detile_bands(index * per_worker, part));
         }
     });
     Ok(())
 }
 
+/// Bands of blocks are disjoint in both images, so a large target is copied by several
+/// threads: a 3840 x 2160 image is 33 MiB of scattered 16-byte runs. More than four threads
+/// gain nothing, because the copy is bound by memory bandwidth.
+fn tile_workers(tiled_bytes: usize, bands: usize) -> usize {
+    const PARALLEL_BYTES: usize = 4 << 20;
+    const WORKERS: usize = 4;
+    if tiled_bytes < PARALLEL_BYTES {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(WORKERS)
+        .min(bands)
+}
+
 fn visit_rgba8_render_target_rows(
     layout: &Layout,
-    mut visit: impl FnMut(std::ops::Range<usize>, std::ops::Range<usize>, usize, &[usize]),
+    visit: impl FnMut(std::ops::Range<usize>, std::ops::Range<usize>, usize, &[usize]),
 ) {
-    let mip = &layout.mips[0];
-    let block = layout.block.as_ref().expect("RGBA8 render target block");
-    let row_bytes = mip.cols as usize * 4;
-    let block_bytes = block.size as usize;
-    let block_row_bytes = block.width as usize * 4;
-    let block_height = block.height as usize;
-    let columns = (mip.pitch / block.width) as usize;
-    let mask = block_bytes - 1;
-    // Four aligned pixels are contiguous in R_X. The same runs serve both
-    // directions and omit the padding to the right and below the image.
-    let x_swizzle: Vec<_> = (0..block.width)
-        .step_by(4)
-        .map(|x| layout.in_row(mip, block, x) as usize & mask)
-        .collect();
-    let y_swizzle: Vec<_> = (0..block.height)
-        .map(|y| layout.row_base(mip, block, y, 0) as usize & mask)
-        .collect();
-    for (band, start_y) in (0..mip.rows as usize).step_by(block_height).enumerate() {
-        let rows = (mip.rows as usize - start_y).min(block_height);
-        for column in 0..columns {
-            let start = (band * columns + column) * block_bytes;
-            let left = column * block_row_bytes;
-            let right = (left + block_row_bytes).min(row_bytes);
-            for (row, &y) in y_swizzle[..rows].iter().enumerate() {
-                let offset = (start_y + row) * row_bytes;
-                visit(offset + left..offset + right, start..start + block_bytes, y, &x_swizzle);
+    let geometry = Rgba8Rows::new(layout);
+    geometry.visit(0..geometry.bands(), visit);
+}
+
+/// The row runs of one RGBA8 64KB_R_X render target, band of blocks by band.
+struct Rgba8Rows {
+    rows: usize,
+    row_bytes: usize,
+    block_bytes: usize,
+    block_row_bytes: usize,
+    block_height: usize,
+    columns: usize,
+    x_swizzle: Vec<usize>,
+    y_swizzle: Vec<usize>,
+}
+
+impl Rgba8Rows {
+    fn new(layout: &Layout) -> Self {
+        let mip = &layout.mips[0];
+        let block = layout.block.as_ref().expect("RGBA8 render target block");
+        let block_bytes = block.size as usize;
+        let mask = block_bytes - 1;
+        Self {
+            rows: mip.rows as usize,
+            row_bytes: mip.cols as usize * 4,
+            block_bytes,
+            block_row_bytes: block.width as usize * 4,
+            block_height: block.height as usize,
+            columns: (mip.pitch / block.width) as usize,
+            // Four aligned pixels are contiguous in R_X. The same runs serve both
+            // directions and omit the padding to the right and below the image.
+            x_swizzle: (0..block.width)
+                .step_by(4)
+                .map(|x| layout.in_row(mip, block, x) as usize & mask)
+                .collect(),
+            y_swizzle: (0..block.height)
+                .map(|y| layout.row_base(mip, block, y, 0) as usize & mask)
+                .collect(),
+        }
+    }
+
+    fn bands(&self) -> usize {
+        self.rows.div_ceil(self.block_height)
+    }
+
+    /// Tiled bytes of one band: a full row of blocks.
+    fn band_bytes(&self) -> usize {
+        self.columns * self.block_bytes
+    }
+
+    /// Calls `visit(logical row bytes, block bytes, row swizzle, run swizzles)` for each row
+    /// run of the given bands.
+    fn visit(
+        &self,
+        bands: std::ops::Range<usize>,
+        mut visit: impl FnMut(std::ops::Range<usize>, std::ops::Range<usize>, usize, &[usize]),
+    ) {
+        for band in bands.start..bands.end.min(self.bands()) {
+            let start_y = band * self.block_height;
+            let rows = (self.rows - start_y).min(self.block_height);
+            for column in 0..self.columns {
+                let start = (band * self.columns + column) * self.block_bytes;
+                let left = column * self.block_row_bytes;
+                let right = (left + self.block_row_bytes).min(self.row_bytes);
+                for (row, &y) in self.y_swizzle[..rows].iter().enumerate() {
+                    let offset = (start_y + row) * self.row_bytes;
+                    visit(
+                        offset + left..offset + right,
+                        start..start + self.block_bytes,
+                        y,
+                        &self.x_swizzle,
+                    );
+                }
             }
         }
     }
@@ -1205,6 +1307,14 @@ mod render_target_copy_tests {
         // The specialized detiler initialized the full logical image on success.
         unsafe { recovered.set_len(rgba.len()) };
         assert_eq!(recovered, rgba);
+    }
+
+    #[test]
+    fn rgba8_render_targets_copied_by_several_threads_match_scalar_swizzle() {
+        // Large enough to be split across threads, with whole and partial last bands.
+        for (w, h, xor) in [(3840, 2160, 0), (2560, 1440, 0x91), (1281, 1100, 0xcf)] {
+            check(&surface(w, h, xor));
+        }
     }
 
     #[test]
