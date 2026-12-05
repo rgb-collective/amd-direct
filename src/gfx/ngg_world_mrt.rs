@@ -1,5 +1,8 @@
 //! The captured world draws on private Raphael color and depth planes.
 
+#[path = "ngg_indexed_world.rs"]
+pub(super) mod indexed_world;
+
 use super::{
     ColorTargetFormat, DEPTH_STENCIL_EXTENT, LinearColorTarget, NativeDepthStencil,
     depth_stencil::{guarded_payload, guarded_plane_initialized},
@@ -68,11 +71,14 @@ pub(crate) fn check_gs93f3_arguments(
     selector: u32,
     ordered_args: [u32; 4],
 ) -> Result<(), String> {
-    if point_count != 1
-        || ordered_args != [1, 1, 0, 0]
-        || (selector != 0 && !matches!(selector & 0xf800_0000, 0x1800_0000 | 0x3800_0000))
-    {
-        return Err("GS93F3 requires one checked standalone or compact point".into());
+    let mode = selector & 0xf800_0000;
+    let count = match (selector, mode) {
+        (0, 0) | (_, 0x1800_0000 | 0x3800_0000) => 1,
+        (_, 0x5800_0000) => 2,
+        _ => return Err("GS93F3 selector differs from the checked draw profiles".into()),
+    };
+    if point_count != count || ordered_args != [count, 1, 0, 0] {
+        return Err("GS93F3 arguments differ from its checked selector mode".into());
     }
     Ok(())
 }
@@ -113,12 +119,20 @@ pub(crate) enum ShaderPair {
     StandaloneGs175d,
     AceIndexedGsA209,
     IndirectGs53efB402,
+    AceCompactGs5aaf,
+    AceCompactGs9546,
     AceIndexedGs93f3,
     AceIndexedGs74df,
+    AceIndexedGs74dfFold3,
     DirectLegacyPalette,
     DirectPalette,
+    DirectGs16d7Ps5c68,
+    IndirectGs3e75Ps5c68,
     Indirect,
     IndirectBb19Fe36,
+    IndirectEaf9C222,
+    IndirectE959,
+    IndirectE075,
     IndirectC939,
     IndirectDd03C94d,
     Indirect907eC94d,
@@ -149,12 +163,19 @@ impl ShaderPair {
             Self::StandaloneGs175d => [133, 49],
             Self::AceIndexedGsA209 => [125, 49],
             Self::IndirectGs53efB402 => [81, 49],
+            Self::AceCompactGs5aaf => [52, 25],
+            Self::AceCompactGs9546 => [47, 23],
             Self::AceIndexedGs93f3 => [57, 39],
-            Self::AceIndexedGs74df => [56, 37],
+            Self::AceIndexedGs74df | Self::AceIndexedGs74dfFold3 => [56, 37],
             Self::DirectLegacyPalette => [64, 40],
             Self::DirectPalette => [57, 41],
+            Self::DirectGs16d7Ps5c68 => [61, 41],
+            Self::IndirectGs3e75Ps5c68 => [39, 41],
             Self::Indirect => [36, 44],
             Self::IndirectBb19Fe36 => [50, 68],
+            Self::IndirectEaf9C222 => [33, 45],
+            Self::IndirectE959 => [21, 41],
+            Self::IndirectE075 => [44, 56],
             Self::IndirectC939 => [45, 66],
             Self::IndirectDd03C94d => [108, 39],
             Self::Indirect907eC94d => [80, 39],
@@ -178,6 +199,7 @@ impl ShaderPair {
             Self::IndirectSixTargets
             | Self::IndirectBb19Fe36
             | Self::IndirectC939
+            | Self::IndirectE075
             | Self::IndirectDecal
             | Self::IndirectDecalWave32
             | Self::IndirectLayered5A3d
@@ -193,6 +215,7 @@ impl ShaderPair {
             Self::IndirectSixTargets
             | Self::IndirectBb19Fe36
             | Self::IndirectC939
+            | Self::IndirectE075
             | Self::IndirectDecal
             | Self::IndirectDecalWave32
             | Self::IndirectLayered5A3d
@@ -332,7 +355,9 @@ impl WorldMrtRaster {
             if self.stencil_reference != 0x13
                 || !matches!(
                     self.sample_masks,
-                    [0, 0x0000_ffff | 0xffff_0000] | [0xffff_0000, 0] | [u32::MAX, u32::MAX]
+                    [0, 0x0000_ffff | 0xffff_0000]
+                        | [0x0000_ffff | 0xffff_0000, 0]
+                        | [u32::MAX, u32::MAX]
                 )
             {
                 return Err("GS53EF and PSB402 require their captured stencil reference and sample masks".into());
@@ -345,10 +370,17 @@ impl WorldMrtRaster {
             ShaderPair::StandaloneGs6dce => ("world GS6DCE", 0x40),
             ShaderPair::StandaloneGs175d => ("world GS175D", 0x13),
             ShaderPair::AceIndexedGsA209 => ("world GS A209", 0x13),
+            ShaderPair::AceCompactGs5aaf => ("GS5AAF/PS0D45 world draw", 2),
+            ShaderPair::AceCompactGs9546 => ("GS9546/PS2120 world draw", 0),
             ShaderPair::AceIndexedGs93f3 => ("world GS93F3", 0),
-            ShaderPair::AceIndexedGs74df => ("world GS74DF", 0),
+            ShaderPair::AceIndexedGs74df | ShaderPair::AceIndexedGs74dfFold3 => ("world GS74DF", 0),
+            ShaderPair::DirectGs16d7Ps5c68 => ("GS16D7/PS5C68 world draw", 0x40),
+            ShaderPair::IndirectGs3e75Ps5c68 => ("GS3E75/PS5C68 world draw", 0x40),
             ShaderPair::IndirectTerrainOverlay => ("world terrain overlay", 0x41),
             ShaderPair::IndirectBb19Fe36 => ("GSBB19/PSFE36 world draw", 0x41),
+            ShaderPair::IndirectEaf9C222 => ("GSEAF9/PSC222 world draw", 0),
+            ShaderPair::IndirectE959 => ("GS5DEE/PSE959 world draw", 4),
+            ShaderPair::IndirectE075 => ("GSE075/PS1E5E world draw", 0),
             ShaderPair::IndirectC939 => ("C939 world draw", 0x41),
             ShaderPair::Indirect7AaeA93a => ("GS7AAE/PSA93A world draw", 0x41),
             ShaderPair::IndirectLayered5A3d => ("world GS5A3D/PS3716", 0x41),
@@ -502,8 +534,11 @@ pub(crate) unsafe fn draw_ordered_world<const N: usize>(
         ShaderPair::StandaloneGs8661 => {
             check_gs8661_arguments(draw.point_count, draw.gs_user_data[10], ordered_args)?;
         }
-        ShaderPair::AceIndexedGs74df => {
+        ShaderPair::AceIndexedGs74df | ShaderPair::AceIndexedGs74dfFold3 => {
             check_gs74df_arguments(draw.point_count, draw.gs_user_data[10], ordered_args)?;
+        }
+        ShaderPair::AceCompactGs5aaf | ShaderPair::AceCompactGs9546 => {
+            check_gs5aaf_arguments(draw.point_count, draw.gs_user_data[10], ordered_args)?;
         }
         ShaderPair::AceIndexedGs93f3 => {
             check_gs93f3_arguments(draw.point_count, draw.gs_user_data[10], ordered_args)?;
@@ -520,12 +555,71 @@ pub(crate) unsafe fn draw_ordered_world<const N: usize>(
                 );
             }
         }
+        ShaderPair::DirectGs16d7Ps5c68 => check_gs16d7_arguments(
+            draw.point_count,
+            ordered_args,
+            &draw.gs_user_data,
+            &draw.ps_user_data,
+        )?,
+        ShaderPair::IndirectGs3e75Ps5c68 => check_gs3e75_arguments(
+            draw.point_count,
+            ordered_args,
+            &draw.gs_user_data,
+            &draw.ps_user_data,
+        )?,
         ShaderPair::IndirectDd03C94d | ShaderPair::Indirect907eC94d => {
             check_c94d_arguments(pair, draw.point_count, draw.gs_user_data[10], ordered_args)?;
         }
         _ => check_indirect_arguments(draw.point_count, draw.gs_user_data[10], ordered_args)?,
     }
     submit_world(device, context, draw, pair, raster)
+}
+
+pub(crate) fn check_gs5aaf_arguments(
+    count: u32,
+    selector: u32,
+    arguments: [u32; 4],
+) -> Result<(), String> {
+    if !(1..=32).contains(&count)
+        || selector & 0xf800_0000 != 0x1800_0000
+        || arguments != [count, 1, 0, 0]
+    {
+        return Err("GS5AAF requires one bounded ordered compact span".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn check_gs16d7_arguments(
+    count: u32,
+    args: [u32; 4],
+    gs_data: &[u32],
+    ps_data: &[u32],
+) -> Result<(), String> {
+    if !matches!(count, 1 | 2)
+        || args != [count, 1, 0, 0]
+        || gs_data.get(10) != Some(&0)
+        || gs_data != ps_data
+    {
+        return Err("GS16D7/PS5C68 requires checked direct points and matching shader user data".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn check_gs3e75_arguments(
+    count: u32,
+    args: [u32; 4],
+    gs_data: &[u32],
+    ps_data: &[u32],
+) -> Result<(), String> {
+    if count != 1
+        || args != [1, 1, 0, 0]
+        || gs_data.len() != 12
+        || gs_data[10] & 0xf800_0000 != 0x1000_0000
+        || gs_data != ps_data
+    {
+        return Err("GS3E75/PS5C68 requires one ordered cull point and matching shader user data".into());
+    }
+    Ok(())
 }
 
 fn check_indirect_arguments(count: u32, list_selector: u32, args: [u32; 4]) -> Result<(), String> {
@@ -545,9 +639,10 @@ fn check_c94d_arguments(
     args: [u32; 4],
 ) -> Result<(), String> {
     let count_matches = match pair {
-        // The sealed DD03 plan has already checked the actual fold tag and its backing.
-        ShaderPair::IndirectDd03C94d => (1..=ACE_GROUPED_MAX_POINTS).contains(&count),
-        ShaderPair::Indirect907eC94d => count == 1,
+        // The sealed plan has already checked the actual fold tag and its backing.
+        ShaderPair::IndirectDd03C94d | ShaderPair::Indirect907eC94d => {
+            (1..=ACE_GROUPED_MAX_POINTS).contains(&count)
+        }
         _ => false,
     };
     if !count_matches || args != [count, 1, 0, 0] || selector & 0xf800_0000 != 0x3800_0000 {
@@ -618,14 +713,20 @@ fn encode_world<const N: usize>(
         ShaderPair::IndirectTerrainOverlay
         | ShaderPair::IndirectBb19Fe36
         | ShaderPair::IndirectC939
+        | ShaderPair::IndirectE959
+        | ShaderPair::AceCompactGs5aaf
         | ShaderPair::IndirectDd03C94d
         | ShaderPair::Indirect907eC94d
         | ShaderPair::IndirectLayered5A3d
         | ShaderPair::Indirect7AaeA93a => 0x0009_0016,
         _ => GS_RSRC2,
     };
-    let (gs_sgprs, ps_sgprs, ps_rsrc2) = if pair.is_c94d() {
+    let (gs_sgprs, ps_sgprs, ps_rsrc2) = if pair.is_c94d() || matches!(pair, ShaderPair::AceCompactGs5aaf) {
         (11, 10, 0x14)
+    } else if matches!(pair, ShaderPair::AceCompactGs9546) {
+        (12, 10, 0x14)
+    } else if matches!(pair, ShaderPair::IndirectE959) {
+        (11, 12, 0x18)
     } else {
         (12, 12, 0x18)
     };
@@ -677,15 +778,23 @@ fn emit_stages(stream: &mut Stream, pair: ShaderPair) {
             0xb02,
         ),
         ShaderPair::IndirectBb19Fe36 => (&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], 0x12, 0xb02),
+        ShaderPair::IndirectEaf9C222 => (&[0, 1, 2, 3, 4, 5], 0xa, 0xb02),
+        ShaderPair::IndirectE959 => (&[0, 1, 2], 4, 0x302),
+        ShaderPair::IndirectE075 => (&[1, 2, 3, 4, 5, 0x0308_0006], 0xc, 0xb02),
         ShaderPair::IndirectC939 => (&[0, 2, 3, 4, 5, 6, 0x406], 0xc, 0x302),
         ShaderPair::IndirectDd03C94d | ShaderPair::Indirect907eC94d => {
             (&[0, 1, 2, 3, 4, 5, 6, 0x407, 0x408, 0x409], 0x12, 0x2302)
         }
         ShaderPair::IndirectDecal => (&[1, 2, 3, 4, 5, 0x0308_0006, 0x407], 0xe, 0xb02),
         ShaderPair::IndirectDecalWave32 => (&[1, 2, 3, 4, 5, 6, 0x0308_0007, 0x408], 0x10, 0xb02),
-        ShaderPair::IndirectDither | ShaderPair::AceIndexedGs93f3 | ShaderPair::AceIndexedGs74df => {
+        ShaderPair::IndirectDither
+        | ShaderPair::AceCompactGs5aaf
+        | ShaderPair::AceIndexedGs93f3
+        | ShaderPair::AceIndexedGs74df
+        | ShaderPair::AceIndexedGs74dfFold3 => {
             (&[0, 1, 2, 3, 0x0308_0004, 0x405], 0xa, 0x2b02)
         }
+        ShaderPair::AceCompactGs9546 => (&[0, 1, 2, 0x0308_0003, 0x404], 8, 0x2b02),
         ShaderPair::IndirectFrontFace => (five_inputs, 8, 0x1b02),
         ShaderPair::IndirectLayered => (&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 0x14, 0xb02),
         ShaderPair::Indirect7AaeA93a => {
@@ -693,6 +802,8 @@ fn emit_stages(stream: &mut Stream, pair: ShaderPair) {
         }
         ShaderPair::IndirectTerrainOverlay => (&[0, 1, 2, 3, 4, 5, 6, 7], 0xe, 0xb02),
         ShaderPair::DirectLegacyPalette
+        | ShaderPair::DirectGs16d7Ps5c68
+        | ShaderPair::IndirectGs3e75Ps5c68
         | ShaderPair::IndirectSixInterpolants
         | ShaderPair::IndirectFfd6 => (&[0, 1, 2, 3, 4, 0x0308_0005], 0xa, 0xb02),
         _ => (five_inputs, 8, 0xb02),
@@ -716,9 +827,16 @@ fn emit_stages(stream: &mut Stream, pair: ShaderPair) {
         _ => 0x44444,
     };
     let depth_export = u32::from(pair.is_c94d());
-    stream.set_context(0x028708, &[1, 4, depth_export, color_exports]); // Index, position, Z and color exports
+    let (position_exports, vertex_outputs) = match pair {
+        ShaderPair::IndirectEaf9C222 | ShaderPair::IndirectE959 => (0x44, 0x0040_000f),
+        _ => (4, 0),
+    };
+    stream.set_context(
+        0x028708,
+        &[1, position_exports, depth_export, color_exports],
+    ); // Index, position, Z and color exports
     stream.set_context(0x0287fc, &[128]); // GE_MAX_OUTPUT_PER_SUBGROUP
-    stream.set_context(0x02881c, &[0]); // PA_CL_VS_OUT_CNTL
+    stream.set_context(0x02881c, &[vertex_outputs]); // PA_CL_VS_OUT_CNTL
     stream.set_context(0x028a44, &[0x0040_0801]); // VGT_GS_ONCHIP_CNTL
     stream.set_context(0x028a6c, &[2]); // VGT_GS_OUT_PRIM_TYPE
     stream.set_context(0x028a98, &[0]); // VGT_DRAW_PAYLOAD_CNTL
@@ -779,8 +897,11 @@ fn emit_raster(stream: &mut Stream, raster: WorldMrtRaster, pair: ShaderPair) {
         | ShaderPair::StandaloneGs9302
         | ShaderPair::StandaloneGs7f03
         | ShaderPair::StandaloneGs8661
+        | ShaderPair::AceCompactGs5aaf
+        | ShaderPair::AceCompactGs9546
         | ShaderPair::AceIndexedGs93f3
         | ShaderPair::AceIndexedGs74df
+        | ShaderPair::AceIndexedGs74dfFold3
         | ShaderPair::StandaloneGs6dce
         | ShaderPair::StandaloneGs175d
         | ShaderPair::AceIndexedGsA209
@@ -827,11 +948,260 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gs16d7_ps5c68_packets_match_the_captured_direct_raster() {
+        let pair = ShaderPair::DirectGs16d7Ps5c68;
+        let raster = WorldMrtRaster {
+            stencil_reference: 0x40,
+            sample_masks: [u32::MAX; 2],
+        };
+        let user_data = [
+            0x0141_6cd0, 0x10, 0x05f2_7010, 0x10, 0x4b5d_fe88, 0x10,
+            0x4b5d_fa28, 0x10, 0x4542_ce04, 0x000c_a080, 0, 0x02f1_67f0,
+        ];
+        let encode = |raster| {
+            encode_world(0x1000, 0x2000, &user_data, &user_data, fixture_colors::<5>(), pair, raster)
+        };
+        let stream = encode(raster).unwrap();
+        for packet in [
+            &[0xc002_7600, 0x8a, 0x022c_000f, 0x0009_0018][..],
+            &[0xc004_7600, 8, 0x20, 0, 0x022c_000a, 0x18],
+            &[0xc006_6900, 0x191, 0, 1, 2, 3, 4, 0x0308_0005],
+            &[0xc001_6900, 0x1b1, 0xa],
+            &[0xc002_6900, 0x1b3, 0xb02, 0xb02],
+            &[0xc001_6900, 0x1b6, 6],
+            &[0xc004_6900, 0x1c2, 1, 4, 0, 0x0004_4444],
+            &[0xc003_6900, 0x8d, 0x002c_0050, 0x0003_ffff, 0x0003_ffff],
+            &[0xc003_6900, 0x10b, 0x0003_0030, 0x01ff_ff40, 0x0100_0040],
+            &[0xc004_6900, 0x200, 0x0070_0767, 0, 0x00cc_0010, 0x10],
+            &[0xc002_6900, 0x30e, u32::MAX, u32::MAX],
+        ] {
+            assert!(stream.dw.windows(packet.len()).any(|words| words == packet), "{packet:x?}");
+        }
+        for count in [1, 2] {
+            assert!(check_gs16d7_arguments(count, [count, 1, 0, 0], &user_data, &user_data).is_ok());
+            let mut stream = encode(raster).unwrap();
+            finish_draw(&mut stream, count, pair);
+            assert!(stream.dw.ends_with(&[0xc001_2d00, count, 2, 0xc000_4600, 0x2c]));
+        }
+
+        assert!(check_gs16d7_arguments(0, [0, 1, 0, 0], &user_data, &user_data).is_err());
+        assert!(check_gs16d7_arguments(3, [3, 1, 0, 0], &user_data, &user_data).is_err());
+        assert!(check_gs16d7_arguments(1, [2, 1, 0, 0], &user_data, &user_data).is_err());
+        assert!(check_gs16d7_arguments(1, [1, 2, 0, 0], &user_data, &user_data).is_err());
+        let mut indirect_data = user_data;
+        indirect_data[10] = 0x1000_0000;
+        assert!(check_gs16d7_arguments(1, [1, 1, 0, 0], &indirect_data, &indirect_data).is_err());
+        let mut different_material = user_data;
+        different_material[11] += 4;
+        assert!(check_gs16d7_arguments(1, [1, 1, 0, 0], &user_data, &different_material).is_err());
+        assert!(encode(WorldMrtRaster { stencil_reference: 0, ..raster }).is_err());
+        assert!(encode(WorldMrtRaster { sample_masks: [u32::MAX, 0], ..raster }).is_err());
+    }
+
+    #[test]
+    fn gs3e75_ps5c68_packets_match_the_ordered_five_target_raster() {
+        let pair = ShaderPair::IndirectGs3e75Ps5c68;
+        let raster = WorldMrtRaster {
+            stencil_reference: 0x40,
+            sample_masks: [u32::MAX; 2],
+        };
+        let mut user = [0; 12];
+        for selector in [0x1000_0017, 0x1000_0417] {
+            user[10] = selector;
+            assert!(check_gs3e75_arguments(1, [1, 1, 0, 0], &user, &user).is_ok());
+        }
+        let encode = |raster| {
+            encode_world(0x1000, 0x2000, &user, &user, fixture_colors::<5>(), pair, raster)
+        };
+        let mut stream = encode(raster).unwrap();
+        for packet in [
+            &[0xc002_7600, 0x8a, 0x022c_0009, 0x0009_0018][..],
+            &[0xc004_7600, 8, 0x20, 0, 0x022c_000a, 0x18],
+            &[0xc006_6900, 0x191, 0, 1, 2, 3, 4, 0x0308_0005],
+            &[0xc001_6900, 0x1b1, 0xa],
+            &[0xc002_6900, 0x1b3, 0xb02, 0xb02],
+            &[0xc001_6900, 0x1b6, 6],
+            &[0xc001_6900, 0x1b8, 0x0100_0000],
+            &[0xc004_6900, 0x1c2, 1, 4, 0, 0x0004_4444],
+            &[0xc003_6900, 0x8d, 0x002c_0050, 0x0003_ffff, 0x0003_ffff],
+            &[0xc003_6900, 0x10b, 0x0003_0030, 0x01ff_ff40, 0x0100_0040],
+            &[0xc004_6900, 0x200, 0x0070_0767, 0, 0x00cc_0010, 0x10],
+            &[0xc002_6900, 0x204, 0x0008_0000, 0x0100_024a],
+            &[0xc002_6900, 0x30e, u32::MAX, u32::MAX],
+        ] {
+            assert!(stream.dw.windows(packet.len()).any(|words| words == packet), "{packet:x?}");
+        }
+        finish_draw(&mut stream, 1, pair);
+        assert!(stream.dw.ends_with(&[0xc001_2d00, 1, 2, 0xc000_4600, 0x2c]));
+        assert!(encode(WorldMrtRaster { stencil_reference: 0, ..raster }).is_err());
+        assert!(encode(WorldMrtRaster { sample_masks: [u32::MAX, 0], ..raster }).is_err());
+        assert!(encode_world(0x1000, 0x2000, &user, &user, fixture_colors::<6>(), pair, raster).is_err());
+        for args in [[0, 1, 0, 0], [2, 1, 0, 0], [1, 2, 0, 0], [1, 1, 1, 0], [1, 1, 0, 1]] {
+            assert!(check_gs3e75_arguments(args[0], args, &user, &user).is_err());
+        }
+        for selector in [0, 0x3800_0000] {
+            let mut wrong_mode = user;
+            wrong_mode[10] = selector;
+            assert!(check_gs3e75_arguments(1, [1, 1, 0, 0], &wrong_mode, &wrong_mode).is_err());
+        }
+        let mut different_material = user;
+        different_material[11] = 1;
+        assert!(check_gs3e75_arguments(1, [1, 1, 0, 0], &user, &different_material).is_err());
+    }
+
+    #[test]
+    fn gs5aaf_ps0d45_packets_preserve_compact_raster_state() {
+        let pair = ShaderPair::AceCompactGs5aaf;
+        let raster = WorldMrtRaster {
+            stencil_reference: 2,
+            sample_masks: [u32::MAX; 2],
+        };
+        let gs = [1; 12];
+        let ps = [2; 12];
+        let mut stream =
+            encode_world(0x1000, 0x2000, &gs, &ps, fixture_colors::<5>(), pair, raster)
+                .unwrap();
+        let gs_user = [&[0xc00b_7600, 0x8c], &gs[..11]].concat();
+        let ps_user = [&[0xc00a_7600, 0x0c], &ps[..10]].concat();
+        for packet in [
+            &[0xc002_7600, 0x8a, 0x022c_000c, 0x0009_0016][..],
+            &[0xc004_7600, 8, 0x20, 0, 0x022c_0006, 0x14],
+            &gs_user,
+            &ps_user,
+            &[0xc006_6900, 0x191, 0, 1, 2, 3, 0x0308_0004, 0x405],
+            &[0xc002_6900, 0x1b3, 0x2b02, 0x2b02],
+            &[0xc004_6900, 0x1c2, 1, 4, 0, 0x44444],
+            &[0xc003_6900, 0x10b, 0x0003_0030, 0x01ff_ff02, 0x0100_0002],
+            &[0xc004_6900, 0x200, 0x0070_0767, 0, 0x00cc_0010, 0x70],
+            &[0xc001_6900, 0x2f8, 0],
+            &[0xc002_6900, 0x30e, u32::MAX, u32::MAX],
+        ] {
+            assert!(stream.dw.windows(packet.len()).any(|actual| actual == packet), "{packet:x?}");
+        }
+        finish_draw(&mut stream, 8, pair);
+        assert!(stream.dw.ends_with(&[0xc001_2d00, 8, 2, 0xc000_4600, 0x2c]));
+        for count in [8, 12, 18, 32] {
+            assert!(check_gs5aaf_arguments(count, 0x18ab_fd84, [count, 1, 0, 0]).is_ok());
+        }
+        assert!(check_gs5aaf_arguments(0, 0x18ab_fd84, [0, 1, 0, 0]).is_err());
+        assert!(check_gs5aaf_arguments(33, 0x18ab_fd84, [33, 1, 0, 0]).is_err());
+        assert!(check_gs5aaf_arguments(8, 0x38ab_fd84, [8, 1, 0, 0]).is_err());
+        assert!(WorldMrtRaster { stencil_reference: 0, ..raster }.validate_for_pair(pair).is_err());
+        assert!(WorldMrtRaster { sample_masks: [u32::MAX, 0], ..raster }.validate_for_pair(pair).is_err());
+    }
+
+    #[test]
+    fn e959_packets_preserve_clip_exports_and_five_target_raster() {
+        let pair = ShaderPair::IndirectE959;
+        let raster = WorldMrtRaster {
+            stencil_reference: 4,
+            sample_masks: [u32::MAX; 2],
+        };
+        let gs = [
+            0x0141_6cd0, 0x10, 0x0e6d_d410, 0x10, 0x4c36_90b0, 0x10, 0x4c36_90a8, 0x10,
+            0x468d_0bb6, 0x0009_2080, 0x1000_7817, 0x02f2_a820,
+        ];
+        let mut ps = gs;
+        ps[11] = 0x02f2_a850;
+        let mut stream =
+            encode_world(0x1000, 0x2000, &gs, &ps, fixture_colors::<5>(), pair, raster)
+                .unwrap();
+        let gs_user = [&[0xc00b_7600, 0x8c], &gs[..11]].concat();
+        let ps_user = [&[0xc00c_7600, 0x0c], &ps[..]].concat();
+        for packet in [
+            &[0xc002_7600, 0x8a, 0x022c_0005, 0x0009_0016][..],
+            &[0xc004_7600, 8, 0x20, 0, 0x022c_000a, 0x18],
+            &gs_user,
+            &ps_user,
+            &[0xc003_6900, 0x191, 0, 1, 2],
+            &[0xc001_6900, 0x1b1, 4],
+            &[0xc002_6900, 0x1b3, 0x302, 0x302],
+            &[0xc001_6900, 0x1b6, 3],
+            &[0xc004_6900, 0x1c2, 1, 0x44, 0, 0x44444],
+            &[0xc001_6900, 0x207, 0x0040_000f],
+            &[0xc003_6900, 0x10b, 0x0003_0030, 0x01ff_ff04, 0x0100_0004],
+        ] {
+            assert!(stream.dw.windows(packet.len()).any(|words| words == packet), "{packet:x?}");
+        }
+        finish_draw(&mut stream, 2, pair);
+        assert!(stream.dw.ends_with(&[0xc001_2d00, 2, 2, 0xc000_4600, 0x2c]));
+        assert!(WorldMrtRaster { stencil_reference: 0, ..raster }.validate_for_pair(pair).is_err());
+        assert!(WorldMrtRaster { sample_masks: [u32::MAX, 0], ..raster }.validate_for_pair(pair).is_err());
+        assert!(encode_world(0x1000, 0x2000, &gs, &ps, fixture_colors::<6>(), pair, raster).is_err());
+    }
+
+    #[test]
+    fn eaf9_c222_packets_preserve_clip_exports_and_five_target_raster() {
+        let pair = ShaderPair::IndirectEaf9C222;
+        let raster = WorldMrtRaster {
+            stencil_reference: 0,
+            sample_masks: [u32::MAX; 2],
+        };
+        let user = [
+            0x0141_6cd0, 0x10, 0x0aad_4a90, 0x10, 0x4c36_9310, 0x10, 0x4c36_9308, 0x10,
+            0x5ea0_f3f4, 0x016c_1080, 0x1000_2817, 0x030e_fe10,
+        ];
+        let mut stream =
+            encode_world(0x1000, 0x2000, &user, &user, fixture_colors::<5>(), pair, raster)
+                .unwrap();
+        let gs_user = [&[0xc00c_7600, 0x8c], &user[..]].concat();
+        let ps_user = [&[0xc00c_7600, 0x0c], &user[..]].concat();
+        for packet in [
+            &[0xc002_7600, 0x8a, 0x022c_0008, 0x0009_0018][..],
+            &[0xc004_7600, 8, 0x20, 0, 0x022c_000b, 0x18],
+            &gs_user,
+            &ps_user,
+            &[0xc006_6900, 0x191, 0, 1, 2, 3, 4, 5],
+            &[0xc001_6900, 0x1b1, 0xa],
+            &[0xc002_6900, 0x1b3, 0xb02, 0xb02],
+            &[0xc001_6900, 0x1b6, 6],
+            &[0xc001_6900, 0x1b8, 0x0100_0000],
+            &[0xc004_6900, 0x1c2, 1, 0x44, 0, 0x0004_4444],
+            &[0xc001_6900, 0x207, 0x0040_000f],
+            &[0xc004_6900, 0x200, 0x0070_0767, 0, 0x00cc_0010, 0x10],
+            &[0xc003_6900, 0x10b, 0x0003_0030, 0x01ff_ff00, 0x0100_0000],
+            &[0xc003_6900, 0x8d, 0x002c_0050, COLOR_MASK, COLOR_MASK],
+            &[0xc002_6900, 0x204, 0x0008_0000, 0x0100_024a],
+            &[0xc002_6900, 0x30e, u32::MAX, u32::MAX],
+            &[0xc00b_6900, 0x354, 0x2004_0000, 0, 0, 0, 0x40714],
+            &[0xc001_6900, 0x367, 0],
+        ] {
+            assert!(
+                stream.dw.windows(packet.len()).any(|words| words == packet),
+                "{packet:x?}"
+            );
+        }
+        finish_draw(&mut stream, 6, pair);
+        assert!(stream.dw.ends_with(&[0xc001_2d00, 6, 2, 0xc000_4600, 0x2c]));
+
+        assert!(
+            WorldMrtRaster {
+                stencil_reference: 0x40,
+                ..raster
+            }
+            .validate_for_pair(pair)
+            .is_err()
+        );
+        assert!(
+            WorldMrtRaster {
+                sample_masks: [u32::MAX, 0],
+                ..raster
+            }
+            .validate_for_pair(pair)
+            .is_err()
+        );
+        assert!(
+            encode_world(0x1000, 0x2000, &user, &user, fixture_colors::<6>(), pair, raster)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn gs53ef_packets_preserve_captured_sample_mask_and_stage_interface() {
         let pair = ShaderPair::IndirectGs53efB402;
         let raster = WorldMrtRaster {
             stencil_reference: 0x13,
-            sample_masks: [0, 0xffff_0000],
+            sample_masks: [0x0000_ffff, 0],
         };
         let mut user = [0; 12];
         user[10] = 0x1000_0417;
@@ -846,7 +1216,7 @@ mod tests {
             &[0xc003_6900, 0x8d, 0x002c_0050, 0x0003_ffff, 0x0003_ffff],
             &[0xc003_6900, 0x10b, 0x0003_0030, 0x01ff_ff13, 0x0100_0013],
             &[0xc004_6900, 0x200, 0x0070_0767, 0, 0x00cc_0010, 0x70],
-            &[0xc002_6900, 0x30e, 0, 0xffff_0000],
+            &[0xc002_6900, 0x30e, 0x0000_ffff, 0],
             &[0xc001_6900, 0x313, 0x6000],
         ] {
             assert!(stream.dw.windows(packet.len()).any(|words| words == packet), "{packet:x?}");
@@ -855,6 +1225,7 @@ mod tests {
         assert!(stream.dw.ends_with(&[0xc001_2d00, 1, 2, 0xc000_4600, 0x2c]));
         assert!(WorldMrtRaster { sample_masks: [u32::MAX; 2], ..raster }.validate_for_pair(pair).is_ok());
         assert!(WorldMrtRaster { sample_masks: [0, 0x0000_ffff], ..raster }.validate_for_pair(pair).is_ok());
+        assert!(WorldMrtRaster { sample_masks: [0, 0xffff_0000], ..raster }.validate_for_pair(pair).is_ok());
         assert!(WorldMrtRaster { sample_masks: [0xffff_0000, 0], ..raster }.validate_for_pair(pair).is_ok());
         assert!(WorldMrtRaster { sample_masks: [0, u32::MAX], ..raster }.validate_for_pair(pair).is_err());
         assert!(WorldMrtRaster { stencil_reference: 0, ..raster }.validate_for_pair(pair).is_err());
@@ -1099,13 +1470,16 @@ mod tests {
                 0x38ab_34fc,
             ),
             (ShaderPair::Indirect907eC94d, 0x022c_0013, 1, 0x38ab_a866),
+            (ShaderPair::Indirect907eC94d, 0x022c_0013, 243, 0x38ab_8a6c),
+            (
+                ShaderPair::Indirect907eC94d,
+                0x022c_0013,
+                ACE_GROUPED_MAX_POINTS,
+                0x38ab_8a6c,
+            ),
         ] {
             check_c94d_arguments(pair, count, selector, [count, 1, 0, 0]).unwrap();
-            let overflow = if matches!(pair, ShaderPair::IndirectDd03C94d) {
-                ACE_GROUPED_MAX_POINTS + 1
-            } else {
-                2
-            };
+            let overflow = ACE_GROUPED_MAX_POINTS + 1;
             assert!(check_c94d_arguments(pair, overflow, selector, [overflow, 1, 0, 0]).is_err());
             assert!(check_c94d_arguments(pair, count, 0x1000_0017, [count, 1, 0, 0]).is_err());
             assert!(check_c94d_arguments(pair, count, selector, [count, 1, 1, 0]).is_err());
@@ -1256,6 +1630,38 @@ mod tests {
                 "{packet:x?}"
             );
         }
+    }
+
+    #[test]
+    fn gs93f3_shift_two_emits_two_folded_command_points() {
+        let selector = 0x58ab_1be5;
+        let arguments = [2, 1, 0, 0];
+        assert!(check_gs93f3_arguments(2, selector, arguments).is_ok());
+        for selector in [0, 0x1800_0000, 0x3800_0000] {
+            assert!(check_gs93f3_arguments(1, selector, [1, 1, 0, 0]).is_ok());
+            assert!(check_gs93f3_arguments(2, selector, arguments).is_err());
+        }
+        assert!(check_gs93f3_arguments(1, selector, [1, 1, 0, 0]).is_err());
+        assert!(check_gs93f3_arguments(3, selector, [3, 1, 0, 0]).is_err());
+        assert!(check_gs93f3_arguments(2, selector, [2, 2, 0, 0]).is_err());
+
+        let pair = ShaderPair::AceIndexedGs93f3;
+        let user = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, selector, 0];
+        let mut stream = encode_world(
+            0x1000,
+            0x2000,
+            &user,
+            &user,
+            fixture_colors::<5>(),
+            pair,
+            WorldMrtRaster {
+                stencil_reference: 0,
+                sample_masks: [u32::MAX; 2],
+            },
+        )
+        .unwrap();
+        finish_draw(&mut stream, arguments[0], pair);
+        assert!(stream.dw.ends_with(&[0xc001_2d00, 2, 2, 0xc000_4600, 0x2c]));
     }
 
     #[test]
@@ -1484,7 +1890,7 @@ mod tests {
     }
 
     #[test]
-    fn gs_a209_encodes_observed_raw_compact_draws() {
+    fn gs_a209_encodes_observed_compact_and_folded_draws() {
         let pair = ShaderPair::AceIndexedGsA209;
         let raster = WorldMrtRaster {
             stencil_reference: 0x13,
@@ -1515,7 +1921,15 @@ mod tests {
         assert!(check_a209_arguments(3, 0x18ab_75ae, [3, 1, 0, 0]).is_ok());
         assert!(check_a209_arguments(1, 0x38ab_6407, [1, 1, 0, 0]).is_ok());
         assert!(check_a209_arguments(1, 0x18ab_6407, [1, 1, 0, 0]).is_err());
-        assert!(check_a209_arguments(1, 0x78ab_75af, [1, 1, 0, 0]).is_err());
+        assert_eq!(check_a209_arguments(1, 0x78aa_3023, [1, 1, 0, 0]).unwrap(), 3);
+        assert!(check_a209_arguments(3, 0x78aa_3023, [3, 1, 0, 0]).is_err());
+        let mut folded_user = user;
+        folded_user[10] = 0x78aa_3023;
+        let mut folded = encode_world(
+            0x1000, 0x2000, &folded_user, &folded_user, fixture_colors::<5>(), pair, raster,
+        ).unwrap();
+        finish_draw(&mut folded, 1, pair);
+        assert!(folded.dw.ends_with(&[0xc001_2d00, 1, 2, 0xc000_4600, 0x2c]));
         assert!(check_a209_arguments(23, 0, [23, 1, 0, 0]).is_err());
         assert!(check_a209_arguments(23, 0x38aa_4739, [23, 1, 0, 0]).is_err());
         assert!(check_a209_arguments(22, user[10], [22, 1, 0, 0]).is_err());

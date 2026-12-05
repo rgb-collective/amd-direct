@@ -60,7 +60,13 @@ pub fn vgprs(inst: &Inst) -> Vec<(u32, u32)> {
             }
         }
         Format::Vop3 | Format::Vop3p => {
-            for s in ["src0", "src1", "src2"] {
+            // FP16 interpolation packs the attribute, channel and high-half bit
+            // into SRC0. The high-half bit would look like a VGPR selector.
+            let first = usize::from(matches!(
+                (inst.format, inst.op),
+                (Format::Vop3, 0x342 | 0x343 | 0x35a)
+            ));
+            for s in &["src0", "src1", "src2"][first..] {
                 src9(&mut v, inst.get(s), w);
             }
             if !valu_sdst(inst) {
@@ -172,4 +178,28 @@ pub fn vgprs(inst: &Inst) -> Vec<(u32, u32)> {
 /// One past the highest VGPR a program touches.
 pub fn vgpr_count(insts: &[(usize, Inst)]) -> u32 {
     insts.iter().flat_map(|(_, i)| vgprs(i)).map(|(f, n)| f + n).max().unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::isa::decode_one;
+
+    #[test]
+    fn fp16_interp_attributes_are_not_registers() {
+        let cases: [([u32; 2], &[(u32, u32)]); 4] = [
+            // v_interp_p1ll_f16 v3, v4, attr31.z high
+            ([0xd742_0003, 0x0002_099f], &[(4, 1), (3, 1)]),
+            // v_interp_p1lv_f16 v7, v8, attr31.z, v23 high
+            ([0xd743_0007, 0x045e_119f], &[(8, 1), (23, 1), (7, 1)]),
+            // v_interp_p2_f16 v5, v6, attr31.z, v42 high
+            ([0xd75a_0005, 0x04aa_0d9f], &[(6, 1), (42, 1), (5, 1)]),
+            // v_fma_f32 v5, v42, v6, v7
+            ([0xd54b_0005, 0x041e_0d2a], &[(42, 1), (6, 1), (7, 1), (5, 1)]),
+        ];
+        for (code, expected) in cases {
+            let inst = decode_one(&code, 0).unwrap();
+            assert_eq!(vgprs(&inst), expected);
+        }
+    }
 }

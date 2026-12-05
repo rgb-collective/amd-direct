@@ -2,10 +2,14 @@
 
 #[path = "geometry_ace_grouped.rs"]
 pub(super) mod ace_grouped;
+#[path = "geometry_907e.rs"]
+pub(super) mod gs907e;
 #[path = "geometry_decal.rs"]
 pub(super) mod decal;
 #[path = "geometry_dual_atlas.rs"]
 pub(super) mod dual_atlas;
+#[path = "geometry_eaf9.rs"] // Scratch leaf pending exact ordered fixture and runtime routing.
+pub(super) mod eaf9;
 #[path = "geometry_external.rs"]
 mod external;
 #[path = "geometry_indirect_dither.rs"]
@@ -27,6 +31,10 @@ pub(super) use gs7f03::validate_geometry_7f03;
 #[path = "geometry_8661.rs"]
 mod gs8661;
 pub(super) use gs8661::validate_geometry_8661;
+#[path = "geometry_9546.rs"]
+pub(super) mod gs9546;
+#[path = "geometry_5aaf.rs"]
+pub(super) mod gs5aaf;
 #[path = "geometry_a209.rs"]
 pub(super) mod a209;
 #[path = "geometry_53ef.rs"]
@@ -38,6 +46,9 @@ pub(super) mod gs5a3d;
 pub(super) use gs5a3d::prepare_5a3d;
 #[path = "geometry_a57e.rs"]
 pub(super) mod a57e;
+
+#[path = "geometry_5dee.rs"]
+pub(super) mod gs5dee;
 
 use super::{OrderedMeshCheck, PaletteRowSelector, WorldPaletteRow, pixel::PixelTexture};
 #[path = "geometry_6dce.rs"]
@@ -67,7 +78,8 @@ const NATIVE_SHA: [u8; 32] = [
 const LIMIT: u64 = 1 << 48;
 const MAX_POINTS: u32 = 128;
 const MAX_PACKED_BYTES: u64 = 256 * 1024;
-const GS8541_LARGE_PACKED_BYTES: u64 = 0x4fe00;
+pub const GS8541_MAX_ORDERED_POINTS: u32 = 256;
+pub const GS8541_MAX_PACKED_BYTES: u64 = 1024 * 1024;
 const RAW: u32 = 0x3000_5004;
 const RECORDS: u32 = 0x5204;
 const LIST_RECORDS: u32 = 0x14204;
@@ -93,7 +105,9 @@ pub(super) struct GeometryPlan {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GeometryProgram {
     Gs8541,
+    Gs3E75,
     Gs6Bf1,
+    GsE075,
     Gs342b,
     Gs7Aae,
     Gs3Ff2,
@@ -111,7 +125,9 @@ enum GeometryProgram {
 
 fn lower(text: &[u32], program: GeometryProgram) -> Result<Vec<u32>, String> {
     static NATIVE: OnceLock<Result<Vec<u32>, String>> = OnceLock::new();
+    static NATIVE_3E75: OnceLock<Result<Vec<u32>, String>> = OnceLock::new();
     static NATIVE_6BF1: OnceLock<Result<Vec<u32>, String>> = OnceLock::new();
+    static NATIVE_E075: OnceLock<Result<Vec<u32>, String>> = OnceLock::new();
     static NATIVE_7AAE: OnceLock<Result<Vec<u32>, String>> = OnceLock::new();
     static NATIVE_342B: OnceLock<Result<Vec<u32>, String>> = OnceLock::new();
     static NATIVE_3FF2: OnceLock<Result<Vec<u32>, String>> = OnceLock::new();
@@ -136,6 +152,22 @@ fn lower(text: &[u32], program: GeometryProgram) -> Result<Vec<u32>, String> {
 
     let (words, retail, debug_delta, original_sha, lowered_words, lowered_sha, stats, cache) =
         match program {
+            GeometryProgram::Gs3E75 => (
+                744,
+                0xb1c / 4,
+                0x248,
+                [
+                    0x38, 0x7b, 0x0b, 0xd7, 0x5c, 0x7c, 0xd6, 0xe5, 0x8d, 0xa1, 0x53, 0x22, 0x86, 0xd2, 0x0f, 0x16,
+                    0x90, 0x8e, 0xd1, 0x84, 0x0c, 0x2d, 0xc7, 0x60, 0x03, 0x49, 0x87, 0x5f, 0xec, 0xe4, 0x60, 0x31,
+                ],
+                983,
+                [
+                    0xe8, 0x17, 0x6b, 0x2e, 0x53, 0x51, 0xe1, 0x90, 0x17, 0x3a, 0x65, 0x99, 0x2c, 0xa6, 0x6a, 0xe6,
+                    0x71, 0x1a, 0xff, 0x5e, 0x3e, 0x28, 0x89, 0x8e, 0x71, 0x9f, 0x8b, 0x31, 0xb5, 0x72, 0x1c, 0x34,
+                ],
+                (39, 90, 15, 0, 0),
+                &NATIVE_3E75,
+            ),
             GeometryProgram::Gs8541 => (
                 GS_DWORDS,
                 RETAIL_DWORDS,
@@ -163,6 +195,24 @@ fn lower(text: &[u32], program: GeometryProgram) -> Result<Vec<u32>, String> {
                 ],
                 (41, 92, 16, 0, 0),
                 &NATIVE_6BF1,
+            ),
+            GeometryProgram::GsE075 => (
+                776,
+                0xb9c / 4,
+                0x268,
+                [
+                    0xeb, 0x67, 0x7f, 0xe7, 0x0f, 0x77, 0x50, 0x0c, 0xcf, 0x41, 0x89, 0x06, 0x39,
+                    0x23, 0xc1, 0x2b, 0x05, 0xe2, 0xab, 0x95, 0xd4, 0x6d, 0xd7, 0x8d, 0x3f, 0xc4,
+                    0x12, 0x9f, 0x76, 0x5f, 0x1a, 0x9e,
+                ],
+                1015,
+                [
+                    0xdd, 0x22, 0x08, 0x28, 0x75, 0xa5, 0x0b, 0xa8, 0x29, 0xb7, 0xe7, 0xf9, 0x81,
+                    0xd5, 0x8c, 0x7b, 0x61, 0xdd, 0x43, 0x64, 0xfe, 0xab, 0xef, 0xa0, 0x2e, 0x68,
+                    0x97, 0x56, 0x8f, 0xb1, 0xd5, 0xa0,
+                ],
+                (44, 94, 17, 0, 0),
+                &NATIVE_E075,
             ),
             GeometryProgram::Gs342b => (
                 1116,
@@ -828,6 +878,60 @@ pub(super) fn validate_geometry_with_native_checks<'a>(
     .map(|(plan, _)| plan)
 }
 
+/// Stages one original GS3E75 B266 point with the shared GPU resource checks.
+pub(super) fn validate_geometry_3e75<'a>(
+    text: &[u32],
+    user: &[u32; 32],
+    expected_args: [u32; 4],
+    published_list: Range<u64>,
+    read: impl FnMut(u64, &mut [u8]) -> Result<(), String>,
+    mesh: &'a mut OrderedMeshCheck<'a>,
+    row: &'a mut PaletteRowSelector<'a>,
+) -> Result<GeometryPlan, String> {
+    if expected_args != [1, 1, 0, 0] || user[10] & 0xf800_0000 != 0x1000_0000 {
+        return Err("GS3E75 requires its measured one-point ordered B266 geometry".into());
+    }
+    validate_geometry_impl(
+        text,
+        user,
+        expected_args,
+        published_list,
+        read,
+        GeometryProgram::Gs3E75,
+        Some(NativeChecks { mesh, row }),
+    )
+    .map(|(plan, _)| plan)
+}
+
+/// Stages the authenticated E075 draw's own ordered fixed transforms, mesh,
+/// scene inputs and atlas. The GPU callbacks check reached rows and vertex reads.
+pub(super) fn validate_geometry_e075<'a>(
+    text: &[u32],
+    user: &[u32; 32],
+    expected_args: [u32; 4],
+    published_list: Range<u64>,
+    read: impl FnMut(u64, &mut [u8]) -> Result<(), String>,
+    mesh: &'a mut OrderedMeshCheck<'a>,
+    row: &'a mut PaletteRowSelector<'a>,
+) -> Result<GeometryPlan, String> {
+    if expected_args != [1, 1, 0, 0]
+        || user[10] & 0xf800_0000 != 0x1000_0000
+        || u64::from(user[9] >> 12) << 4 != 0x460
+    {
+        return Err("GS E075 requires its measured one-point ordered B266 geometry".into());
+    }
+    validate_geometry_impl(
+        text,
+        user,
+        expected_args,
+        published_list,
+        read,
+        GeometryProgram::GsE075,
+        Some(NativeChecks { mesh, row }),
+    )
+    .map(|(plan, _)| plan)
+}
+
 /// Validates GS6BF1 and retains the secondary image when its native branch is active.
 pub(super) fn validate_geometry_6bf1_with_native_checks<'a>(
     text: &[u32],
@@ -921,9 +1025,17 @@ fn validate_geometry_impl(
     program: GeometryProgram,
     mut checks: Option<NativeChecks<'_>>,
 ) -> Result<(GeometryPlan, Option<PixelTexture>), String> {
-    let [points @ 1..=MAX_POINTS, 1, 0, 0] = expected_args else {
+    let max_points = if program == GeometryProgram::Gs8541 && checks.is_some() {
+        GS8541_MAX_ORDERED_POINTS
+    } else {
+        MAX_POINTS
+    };
+    let [points, 1, 0, 0] = expected_args else {
         return Err("world geometry requires one bounded ordered point list".into());
     };
+    if !(1..=max_points).contains(&points) {
+        return Err("world geometry requires one bounded ordered point list".into());
+    }
     let code = lower(text, program)?;
     let mut memory = Reader {
         read,
@@ -945,6 +1057,9 @@ fn validate_geometry_impl(
     )?
     .to_vec();
     let mesh = memory.descriptor(local, 0x20, 1, RAW, "mesh")?;
+    if program == GeometryProgram::GsE075 && mesh.count != 0xa0 {
+        return Err("GS E075 mesh extent differs from the captured layout".into());
+    }
     let vertices = if checks.is_none() {
         Some(checked_vertices(&mut memory, &mesh, cluster_ids(&ordered))?)
     } else {
@@ -1060,13 +1175,21 @@ fn validate_geometry_impl(
     }
     let packed_words = address([user[8], user[9]]);
     let packed_bytes = (packed_words >> 44) << 4;
-    let large_gs8541 =
-        program == GeometryProgram::Gs8541 && packed_bytes == GS8541_LARGE_PACKED_BYTES;
-    if !(128..=MAX_PACKED_BYTES).contains(&packed_bytes) && !large_gs8541 {
+    let packed_limit = if program == GeometryProgram::Gs8541 {
+        GS8541_MAX_PACKED_BYTES
+    } else {
+        MAX_PACKED_BYTES
+    };
+    if !(128..=packed_limit).contains(&packed_bytes) {
         return Err("world geometry packed stream exceeds its bounded descriptor".into());
     }
     let packed_va = (packed_words << 4) & (LIMIT - 1);
     let packed = memory.capture(range(packed_va, packed_bytes, 16)?, "packed vertices")?;
+    // The alternate 3E75 color fetch reads sixteen bytes and needs a distinct proof.
+    // Mode six reads four packed UNORM bytes, sharing the GS8541 accessed footprint.
+    if program == GeometryProgram::Gs3E75 && words::<1>(&packed.bytes[4..8])[0] & 15 != 6 {
+        return Err("GS3E75 requires its verified packed color format".into());
+    }
     if let Some(checks) = checks {
         let selector = (checks.row)(
             fallback_bits,

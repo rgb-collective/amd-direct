@@ -400,6 +400,7 @@ pub fn name(f: Format, op: u16) -> &'static str {
         (Format::Mimg, 0x17) => "image_atomic_umax",
         (Format::Mimg, 0x19) => "image_atomic_or",
         (Format::Mimg, 0x20) => "image_sample",
+        (Format::Mimg, 0xa0) => "image_sample_a",
         (Format::Mimg, 0x24) => "image_sample_l",
         (Format::Mimg, 0x27) => "image_sample_lz",
         (Format::Mimg, 0x2f) => "image_sample_c_lz",

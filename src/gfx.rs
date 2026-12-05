@@ -31,6 +31,7 @@ mod ngg_procedural;
 mod ngg_startup_mrt;
 mod ngg_tile_list_color;
 mod ngg_world_mrt;
+pub(crate) use ngg_world_mrt::check_gs5aaf_arguments;
 mod rectangle_fixture;
 mod startup_target;
 mod triangle;
@@ -72,10 +73,10 @@ pub(crate) use ngg_mesh::COVERAGE_PIXEL;
 pub use ngg_mesh::{
     DEPTH_ATLAS_BYTES, DEPTH_ATLAS_EXTENT, MeshStencilWriteMask, NativeDepthAtlas,
     NggDepthAtlas10d4Draw, NggDepthAtlasDraw, NggIndirectDepthMesh, NggMeshColorDraw,
-    NggMeshStencilDraw, draw_ngg_depth_atlas, draw_ngg_depth_atlas_10d4,
-    draw_ngg_indirect_depth_mesh, draw_ngg_mesh_color, draw_ngg_mesh_color_for_side,
-    draw_ngg_mesh_stencil, draw_ngg_mesh_stencil_for_side, draw_ngg_mesh_stencil_with_mask,
-    emit_direct_skin_depth_points, mesh_stencil_extent,
+    NggMeshStencilDraw, draw_ngg_depth_atlas, draw_ngg_depth_atlas_8d0f, draw_ngg_depth_atlas_10d4,
+    draw_ngg_depth_atlas_703e, draw_ngg_indirect_depth_mesh, draw_ngg_mesh_color,
+    draw_ngg_mesh_color_for_side, draw_ngg_mesh_stencil, draw_ngg_mesh_stencil_for_side,
+    draw_ngg_mesh_stencil_with_mask, emit_direct_skin_depth_points, mesh_stencil_extent,
 };
 pub(crate) use ngg_mesh::{
     NggDirectSkinDepthMesh, check_direct_skin_point_count, draw_ngg_direct_skin_depth_mesh,
@@ -92,13 +93,17 @@ pub use ngg_startup_mrt::{
     STARTUP_MRT_SIDE, STARTUP_MRT_VERTEX_BYTES, execute_startup_mrt, validate_startup_mrt,
 };
 pub use ngg_tile_list_color::{draw_ngg_tile_list_color, draw_ngg_tile_list_stencil};
+pub use ngg_world_mrt::indexed_world::{
+    IndexedWorldProfile, NggIndexedWorldDraw, draw_ngg_indexed_world,
+};
 pub use ngg_world_mrt::{
     NativeWorldColorTargets, NggWorldMrtDraw, WORLD_MRT_COLOR_BYTES, WORLD_MRT_GS_VGPRS,
     WORLD_MRT_POINTS, WORLD_MRT_PS_VGPRS, WorldMrtRaster, draw_ngg_indirect_world_mrt,
     draw_ngg_world_mrt,
 };
 pub(crate) use ngg_world_mrt::{
-    ShaderPair as WorldShaderPair, check_gs74df_arguments, check_gs7f03_arguments, check_gs93f3_arguments,
+    ShaderPair as WorldShaderPair, check_gs16d7_arguments, check_gs3e75_arguments, check_gs74df_arguments,
+    check_gs7f03_arguments, check_gs93f3_arguments,
     check_gs8661_arguments, check_gs9302_arguments, draw_ordered_world,
 };
 pub use rectangle_fixture::ngg_rectangle_smoke;

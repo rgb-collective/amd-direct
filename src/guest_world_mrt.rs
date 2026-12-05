@@ -3,6 +3,7 @@
 mod geometry;
 mod geometry_direct;
 mod geometry_dither;
+pub mod indexed;
 mod pixel;
 
 use crate::{
@@ -16,17 +17,24 @@ use crate::{
 };
 use std::ops::Range;
 
+pub use geometry::gs907e::{Gs907eMeshCheck, Gs907eMeshSelection, gs907e_mesh_window};
 pub use geometry::gs6dce::{GS6DCE_MAX_POINTS, Gs6dceMeshCheck, Gs6dceRemapCount};
+pub use geometry::{GS8541_MAX_ORDERED_POINTS, GS8541_MAX_PACKED_BYTES};
 pub use geometry::a57e::{A57E_MAX_POINTS, GsA57eMeshCheck, GsA57eRemapCount};
 pub use geometry::ace_grouped::{
     ACE_GROUPED_MAX_POINTS, AceGroupedMeshCheck, AceGroupedMeshInput, AceGroupedProfile,
     AceGroupedRow, AceGroupedRowSelector, AceGroupedSelection, ace_grouped_profile,
 };
+pub use geometry::gs5aaf::{Gs5aafChecks, Gs5aafMeshInput};
 pub use geometry::a209::{GsA209Checks, GsA209MeshInput};
 pub use geometry::gs175d::{
     GS175D_MAX_POINTS, Gs175dChecks, ImageTables as Gs175dImageTables, MeshInput as Gs175dMeshInput,
 };
 pub use geometry::gs53ef::{Gs53efChecks, Gs53efDecalInput, Gs53efMeshInput};
+pub use pixel::ps1e5e::{
+    Ps1e5eArraySelection, Ps1e5eGpuSelection, Ps1e5eLookup, Ps1e5eTextureControls,
+    Ps1e5eTextureSelection,
+};
 pub use pixel::ps3da5::{Ps3da5GpuSelection, Ps3da5Lookup, Ps3da5TextureSelection};
 
 pub fn is_gs53ef_shader_pair_size(gs_dwords: usize, ps_dwords: usize) -> bool {
@@ -41,18 +49,37 @@ pub fn is_gsa209_shader_pair_size(gs_dwords: usize, ps_dwords: usize) -> bool {
     gs_dwords == 6464 && ps_dwords == pixel::ps3da5::SOURCE_DWORDS
 }
 
+
+pub use geometry::gs5dee::Gs5deeMeshCheck;
+pub use pixel::e959::TextureSelector as E959TextureSelector;
+
+pub fn is_e959_shader_pair_size(gs_dwords: usize, ps_dwords: usize) -> bool {
+    gs_dwords == geometry::gs5dee::SOURCE_DWORDS && ps_dwords == pixel::e959::SOURCE_DWORDS
+}
+
+pub fn is_eaf9_shader_pair_size(gs_dwords: usize, ps_dwords: usize) -> bool {
+    gs_dwords == geometry::eaf9::SOURCE_DWORDS && ps_dwords == pixel::c222::SOURCE_DWORDS
+}
+
+pub use geometry::eaf9::Eaf9MeshCheck;
+
+pub fn is_gs907e_shader_pair_size(gs_dwords: usize, ps_dwords: usize) -> bool {
+    gs_dwords == geometry::gs907e::ORIGINAL_DWORDS && ps_dwords == pixel::ace_grouped::SOURCE_DWORDS
+}
+
 pub(crate) fn check_a209_arguments(
     count: u32,
     selector: u32,
     arguments: [u32; 4],
-) -> Result<(), String> {
-    let mode = selector & 0xf800_0000;
-    if arguments != [count, 1, 0, 0]
-        || !matches!((mode, count), (0x1800_0000, 3 | 14 | 23) | (0x3800_0000, 1))
-    {
-        return Err("GS A209 requires checked raw or single-member Fold point arguments".into());
+) -> Result<u32, String> {
+    if arguments != [count, 1, 0, 0] {
+        return Err("GS A209 requires checked raw or folded point arguments".into());
     }
-    Ok(())
+    match (selector & 0xf800_0000, count) {
+        (0x1800_0000, 3 | 14 | 23) | (0x3800_0000, 1) => Ok(count),
+        (0x7800_0000, 1) => Ok(3),
+        _ => Err("GS A209 requires checked raw or folded point arguments".into()),
+    }
 }
 pub use geometry::gs5a3d::{
     Gs5a3dMeshCheck, Gs5a3dMeshInput, Gs5a3dMeshProof, Gs5a3dRow, Gs5a3dRowSelector,
@@ -226,6 +253,7 @@ pub type TerrainMaterialSelector<'a> =
 pub enum WorldPaletteProfile {
     Af1a,
     D65a,
+    Gs16d7,
 }
 
 #[derive(Clone, Copy)]
@@ -260,6 +288,12 @@ pub type PaletteMeshCheck<'a> = dyn FnMut(
     + 'a;
 
 pub struct NativeResourceChecks<'a> {
+    pub check_gs5aaf: &'a mut (dyn Gs5aafChecks + 'a),
+    pub check_5dee_mesh: &'a mut Gs5deeMeshCheck<'a>,
+    pub select_e959_textures: &'a mut E959TextureSelector<'a>,
+    pub check_eaf9_mesh: &'a mut Eaf9MeshCheck<'a>,
+    pub check_e075_mesh: &'a mut OrderedMeshCheck<'a>,
+    pub select_1e5e: &'a mut (dyn Ps1e5eGpuSelection + 'a),
     pub check_gsa209: &'a mut (dyn GsA209Checks + 'a),
     pub check_gs53ef: Option<&'a mut (dyn Gs53efChecks + 'a)>,
     pub check_gs175d: &'a mut (dyn Gs175dChecks + 'a),
@@ -361,6 +395,7 @@ pub unsafe fn prepare_with_native_resource_checks(
 
 pub struct AceGroupedChecks<'a> {
     pub check_mesh: &'a mut AceGroupedMeshCheck<'a>,
+    pub check_mesh_907e: Option<&'a mut Gs907eMeshCheck<'a>>,
     pub select_row: &'a mut AceGroupedRowSelector<'a>,
     pub select_materials: &'a mut AceGroupedMaterialSelector<'a>,
 }
@@ -380,7 +415,12 @@ pub unsafe fn prepare_ace_grouped(
     read: impl FnMut(u64, &mut [u8]) -> Result<(), String>,
     checks: AceGroupedChecks<'_>,
 ) -> Result<Plan, String> {
-    let profile = WorldShaderPair::IndirectDd03C94d;
+    let gs907e = is_gs907e_shader_pair_size(geometry.len(), pixel.len());
+    let profile = if gs907e {
+        WorldShaderPair::Indirect907eC94d
+    } else {
+        WorldShaderPair::IndirectDd03C94d
+    };
     request.raster.validate_for_pair(profile)?;
     if request.published_list.is_some()
         || arena.start == 0
@@ -399,16 +439,33 @@ pub unsafe fn prepare_ace_grouped(
         );
     }
     let mut read = bounded_world_reader(read, MAX_GROUPED_SAMPLED_BYTES);
-    let (gs, mut object_ids) = geometry::ace_grouped::validate_geometry_dd03(
-        geometry,
-        &request.gs_user_data,
-        request.arguments,
-        arena,
-        retired_remaps,
-        |address, bytes| read(pixel::ReadKind::Ordinary, address, bytes),
-        checks.check_mesh,
-        checks.select_row,
-    )?;
+    let read_geometry = |address, bytes: &mut [u8]| read(pixel::ReadKind::Ordinary, address, bytes);
+    let (gs, mut object_ids) = if gs907e {
+        let check_mesh = checks
+            .check_mesh_907e
+            .ok_or("GS907E requires its Radeon mesh and export checks")?;
+        geometry::gs907e::validate_geometry_907e(
+            geometry,
+            &request.gs_user_data,
+            request.arguments,
+            arena,
+            retired_remaps,
+            read_geometry,
+            check_mesh,
+            checks.select_row,
+        )
+    } else {
+        geometry::ace_grouped::validate_geometry_dd03(
+            geometry,
+            &request.gs_user_data,
+            request.arguments,
+            arena,
+            retired_remaps,
+            read_geometry,
+            checks.check_mesh,
+            checks.select_row,
+        )
+    }?;
     // The original geometry stage can export flat PARAM8 zero on its fallback path.
     if object_ids.first() != Some(&0) {
         object_ids.insert(0, 0);
@@ -458,6 +515,93 @@ fn prepare_impl(
     read: impl FnMut(u64, &mut [u8]) -> Result<(), String>,
     checks: Option<NativeResourceChecks<'_>>,
 ) -> Result<Plan, String> {
+    let compact_profile = match (geometry.len(), pixel.len()) {
+        (geometry::gs5aaf::SOURCE_DWORDS, pixel::ps0d45::SOURCE_DWORDS) => {
+            Some(WorldShaderPair::AceCompactGs5aaf)
+        }
+        (geometry::gs9546::SOURCE_DWORDS, pixel::ps0d45::PS2120_DWORDS) => {
+            Some(WorldShaderPair::AceCompactGs9546)
+        }
+        _ => None,
+    };
+    if let Some(profile) = compact_profile {
+        let checks = checks.ok_or("world compact draw requires Radeon resource checks")?;
+        return prepare_compact_world(
+            request,
+            geometry,
+            pixel,
+            profile,
+            bounded_world_reader(read, MAX_GROUPED_SAMPLED_BYTES),
+            checks.check_gs5aaf,
+        );
+    }
+    if is_e959_shader_pair_size(geometry.len(), pixel.len()) {
+        let checks = checks.ok_or("GS5DEE and PSE959 require Radeon resource checks")?;
+        return prepare_e959(
+            request,
+            geometry,
+            pixel,
+            bounded_world_reader(read, MAX_GROUPED_SAMPLED_BYTES),
+            checks.check_5dee_mesh,
+            checks.select_e959_textures,
+            checks.select_palette_row,
+        );
+    }
+    if is_eaf9_shader_pair_size(geometry.len(), pixel.len()) {
+        let checks = checks.ok_or("GS EAF9 and PS C222 require Radeon resource checks")?;
+        return prepare_eaf9(
+            request,
+            geometry,
+            pixel,
+            bounded_world_reader(read, MAX_GROUPED_SAMPLED_BYTES),
+            checks.check_eaf9_mesh,
+            checks.select_palette_row,
+        );
+    }
+    if geometry.len() == 776 && pixel.len() == pixel::ps1e5e::SOURCE_DWORDS {
+        let checks = checks.ok_or("GS E075 and PS 1E5E require Radeon resource checks")?;
+        return prepare_e075(
+            request,
+            geometry,
+            pixel,
+            bounded_world_reader(read, MAX_GROUPED_SAMPLED_BYTES),
+            checks.check_e075_mesh,
+            checks.select_1e5e,
+            checks.select_palette_row,
+        );
+    }
+    if geometry.len() == 744 && pixel.len() == pixel::ps5c68::SOURCE_DWORDS {
+        let profile = WorldShaderPair::IndirectGs3e75Ps5c68;
+        let list = request
+            .published_list
+            .clone()
+            .ok_or("GS3E75 requires the retired graphics cull list")?;
+        request.raster.validate_for_pair(profile)?;
+        gfx::check_gs3e75_arguments(
+            request.arguments[0],
+            request.arguments,
+            &request.gs_user_data[..12],
+            &request.ps_user_data[..12],
+        )?;
+        let checks = checks.ok_or("GS3E75/PS5C68 requires native GPU table checks")?;
+        let mut read = bounded_world_reader(read, MAX_GROUPED_SAMPLED_BYTES);
+        let geometry = geometry::validate_geometry_3e75(
+            geometry,
+            &request.gs_user_data,
+            request.arguments,
+            list,
+            |address, bytes| read(pixel::ReadKind::Ordinary, address, bytes),
+            checks.check_ordered_mesh,
+            checks.select_palette_row,
+        )?;
+        let pixel = pixel::ps5c68::validate_pixel(
+            pixel,
+            &request.ps_user_data,
+            &mut read,
+            checks.select_world_materials,
+        )?;
+        return seal_plan(request, profile, geometry, pixel, Vec::new());
+    }
     if is_gsa209_shader_pair_size(geometry.len(), pixel.len()) {
         let checks = checks.ok_or("GS A209 and PS99F7 require Radeon resource checks")?;
         return prepare_a209(
@@ -708,7 +852,16 @@ fn prepare_impl(
             request.gs_user_data[10],
             request.arguments,
         )?;
-        request.raster.validate_for_pair(WorldShaderPair::AceIndexedGs74df)?;
+        let profile = if request
+            .published_list
+            .as_ref()
+            .is_some_and(|range| range.end.checked_sub(range.start) == Some(12))
+        {
+            WorldShaderPair::AceIndexedGs74dfFold3
+        } else {
+            WorldShaderPair::AceIndexedGs74df
+        };
+        request.raster.validate_for_pair(profile)?;
         if request.gs_user_data[..12] != request.ps_user_data[..12] {
             return Err("GS74DF/PSD450 requires shared shader user data".into());
         }
@@ -734,7 +887,7 @@ fn prepare_impl(
             &mut checked_read,
             checks.select_world_materials,
         )?;
-        (WorldShaderPair::AceIndexedGs74df, gs, ps)
+        (profile, gs, ps)
     } else if geometry.len() == 964 && pixel.len() == pixel::fdc8::SOURCE_DWORDS {
         gfx::check_gs93f3_arguments(
             request.arguments[0],
@@ -751,6 +904,7 @@ fn prepare_impl(
         let gs = geometry::validate_geometry_93f3(
             geometry,
             &request.gs_user_data,
+            request.arguments,
             request.published_list.clone(),
             |address, bytes| checked_read(pixel::ReadKind::Ordinary, address, bytes),
             geometry::F7caChecks {
@@ -1116,6 +1270,33 @@ fn prepare_impl(
             select_materials,
         )?;
         (WorldShaderPair::DirectDither, gs, ps)
+    } else if geometry.len() == 1020 && pixel.len() == pixel::ps5c68::SOURCE_DWORDS {
+        let profile = WorldShaderPair::DirectGs16d7Ps5c68;
+        let points = request.arguments[0];
+        request.raster.validate_for_pair(profile)?;
+        gfx::check_gs16d7_arguments(
+            points,
+            request.arguments,
+            &request.gs_user_data[..12],
+            &request.ps_user_data[..12],
+        )?;
+        let checks = checks.ok_or("GS16D7/PS5C68 requires native GPU table checks")?;
+        let gs = geometry_direct::validate_palette_geometry(
+            geometry,
+            &request.gs_user_data,
+            points,
+            WorldPaletteProfile::Gs16d7,
+            |address, bytes| checked_read(pixel::ReadKind::Ordinary, address, bytes),
+            checks.check_palette_mesh,
+            checks.select_palette_row,
+        )?;
+        let ps = pixel::ps5c68::validate_pixel(
+            pixel,
+            &request.ps_user_data,
+            &mut checked_read,
+            checks.select_world_materials,
+        )?;
+        (profile, gs, ps)
     } else if matches!((geometry.len(), pixel.len()), (1056, 1304) | (1020, 1084)) {
         let [points @ 1..=128, 1, 0, 0] = request.arguments else {
             return Err("world palette draw requires bounded direct points".into());
@@ -1174,6 +1355,130 @@ fn prepare_impl(
     seal_plan(request, profile, geometry, pixel, Vec::new())
 }
 
+fn prepare_compact_world(
+    request: Request,
+    gs_text: &[u32],
+    ps_text: &[u32],
+    profile: WorldShaderPair,
+    mut read: impl FnMut(pixel::ReadKind, u64, &mut [u8]) -> Result<(), String>,
+    gs_checks: &mut dyn Gs5aafChecks,
+) -> Result<Plan, String> {
+    request.raster.validate_for_pair(profile)?;
+    if request.gs_user_data[..10] != request.ps_user_data[..10] {
+        return Err("world compact draw requires matching shared user data".into());
+    }
+    let published_entries = request
+        .published_list
+        .clone()
+        .ok_or("world compact draw requires the retired ACE list")?;
+    let (geometry, pixel) = if matches!(profile, WorldShaderPair::AceCompactGs9546) {
+        let geometry = geometry::gs9546::prepare_geometry(
+            gs_text, &request.gs_user_data, request.arguments, published_entries, &mut read, gs_checks,
+        )?;
+        let pixel = pixel::ps0d45::validate_2120(ps_text, &request.ps_user_data, 1, read)?;
+        (geometry, pixel)
+    } else {
+        let geometry = geometry::gs5aaf::prepare_geometry(
+            gs_text, &request.gs_user_data, request.arguments, published_entries, &mut read, gs_checks,
+        )?;
+        let pixel = pixel::ps0d45::validate_pixel(ps_text, &request.ps_user_data, 1, read)?;
+        (geometry, pixel)
+    };
+    seal_plan(request, profile, geometry, pixel, Vec::new())
+}
+
+fn prepare_e959(
+    request: Request,
+    gs_text: &[u32],
+    ps_text: &[u32],
+    mut read: impl FnMut(pixel::ReadKind, u64, &mut [u8]) -> Result<(), String>,
+    check_mesh: &mut Gs5deeMeshCheck<'_>,
+    select_textures: &mut E959TextureSelector<'_>,
+    select_row: &mut PaletteRowSelector<'_>,
+) -> Result<Plan, String> {
+    let profile = WorldShaderPair::IndirectE959;
+    request.raster.validate_for_pair(profile)?;
+    if request.gs_user_data[..11] != request.ps_user_data[..11] {
+        return Err("GS5DEE and PSE959 require matching shared user data".into());
+    }
+    let published = request
+        .published_list
+        .clone()
+        .ok_or("GS5DEE requires the retired graphics cull list")?;
+    let geometry = geometry::gs5dee::validate_geometry(
+        gs_text,
+        &request.gs_user_data,
+        request.arguments,
+        published,
+        |address, bytes| read(pixel::ReadKind::Ordinary, address, bytes),
+        check_mesh,
+        select_row,
+    )?;
+    let pixel = pixel::e959::validate_pixel(ps_text, &request.ps_user_data, read, select_textures)?;
+    seal_plan(request, profile, geometry, pixel, Vec::new())
+}
+
+fn prepare_eaf9(
+    request: Request,
+    gs_text: &[u32],
+    ps_text: &[u32],
+    mut read: impl FnMut(pixel::ReadKind, u64, &mut [u8]) -> Result<(), String>,
+    check_mesh: &mut Eaf9MeshCheck<'_>,
+    select_row: &mut PaletteRowSelector<'_>,
+) -> Result<Plan, String> {
+    let profile = WorldShaderPair::IndirectEaf9C222;
+    request.raster.validate_for_pair(profile)?;
+    if request.gs_user_data[..12] != request.ps_user_data[..12] {
+        return Err("GS EAF9 and PS C222 require matching user data".into());
+    }
+    let published = request
+        .published_list
+        .clone()
+        .ok_or("GS EAF9 requires the retired graphics cull list")?;
+    let geometry = geometry::eaf9::validate_geometry_eaf9(
+        gs_text,
+        &request.gs_user_data,
+        request.arguments,
+        published,
+        |address, bytes| read(pixel::ReadKind::Ordinary, address, bytes),
+        check_mesh,
+        select_row,
+    )?;
+    let pixel = pixel::c222::validate_pixel(ps_text, &request.ps_user_data, read, select_row)?;
+    seal_plan(request, profile, geometry, pixel, Vec::new())
+}
+
+fn prepare_e075<'a>(
+    request: Request,
+    gs_text: &[u32],
+    ps_text: &[u32],
+    mut read: impl FnMut(pixel::ReadKind, u64, &mut [u8]) -> Result<(), String>,
+    check_mesh: &'a mut OrderedMeshCheck<'a>,
+    select_textures: &mut dyn Ps1e5eGpuSelection,
+    select_row: &'a mut PaletteRowSelector<'a>,
+) -> Result<Plan, String> {
+    let profile = WorldShaderPair::IndirectE075;
+    request.raster.validate_for_pair(profile)?;
+    if request.gs_user_data[..12] != request.ps_user_data[..12] {
+        return Err("GS E075 and PS 1E5E require matching user data".into());
+    }
+    let published = request
+        .published_list
+        .clone()
+        .ok_or("GS E075 requires the retired graphics cull list")?;
+    let geometry = geometry::validate_geometry_e075(
+        gs_text,
+        &request.gs_user_data,
+        request.arguments,
+        published,
+        |address, bytes| read(pixel::ReadKind::Ordinary, address, bytes),
+        check_mesh,
+        select_row,
+    )?;
+    let pixel = pixel::ps1e5e::validate_pixel(ps_text, &request.ps_user_data, read, select_textures)?;
+    seal_plan(request, profile, geometry, pixel, Vec::new())
+}
+
 fn prepare_53ef(
     request: Request,
     gs_text: &[u32],
@@ -1229,8 +1534,8 @@ fn prepare_175d(
 }
 
 fn a209_published_list(request: &Request) -> Result<Range<u64>, String> {
-    check_a209_arguments(request.arguments[0], request.gs_user_data[10], request.arguments)?;
-    let count_bytes = u64::from(request.arguments[0]) * 4;
+    let members = check_a209_arguments(request.arguments[0], request.gs_user_data[10], request.arguments)?;
+    let count_bytes = u64::from(members) * 4;
     request.published_list.clone().filter(|list| {
         list.start >= 4096 && list.start.is_multiple_of(4) && list.end <= GUEST_LIMIT
             && list.end.checked_sub(list.start) == Some(count_bytes)
@@ -1454,7 +1759,9 @@ fn draw_prepared<const N: usize>(
     for texture in &sampled_textures {
         if matches!(
             profile,
-            WorldShaderPair::IndirectDd03C94d | WorldShaderPair::IndirectLayered5A3d
+            WorldShaderPair::IndirectDd03C94d
+                | WorldShaderPair::Indirect907eC94d
+                | WorldShaderPair::IndirectLayered5A3d
         )
             && texture.descriptor == [0; 8]
             && texture.guest_base == 0
@@ -1608,9 +1915,13 @@ mod a209_publication_tests {
         assert_eq!(a209_published_list(&request).unwrap(), 0x10cfd1ce40..0x10cfd1ce44);
         request.published_list = Some(0x10cfd1ce40..0x10cfd1ce4c);
         assert!(a209_published_list(&request).is_err());
-        request.gs_user_data[10] = 0x78ab_75af;
-        request.published_list = Some(0x10cfd1cd40..0x10cfd1cd44);
-        assert!(a209_published_list(&request).is_err());
+        request.gs_user_data[10] = 0x78aa_3023;
+        request.published_list = Some(0x10cfd1d180..0x10cfd1d18c);
+        assert_eq!(a209_published_list(&request).unwrap(), 0x10cfd1d180..0x10cfd1d18c);
+        for end in [0x10cfd1d184, 0x10cfd1d188, 0x10cfd1d190] {
+            request.published_list = Some(0x10cfd1d180..end);
+            assert!(a209_published_list(&request).is_err());
+        }
         request.arguments[0] = 23;
         request.gs_user_data[10] = 0x18aa_4739;
         for range in [None, Some(0x10cfd1d400..0x10cfd1d440), Some(0x10cfd1d401..0x10cfd1d45d),

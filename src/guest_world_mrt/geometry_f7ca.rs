@@ -15,6 +15,7 @@ use crate::{
 use std::{collections::BTreeMap, ops::Range};
 
 const MESH_BYTES_MAX: u64 = 0x20000;
+const GS93F3_FOLDED8_MEMBERS: u64 = 8;
 
 pub(in super::super) struct F7caChecks<'a> {
     pub check_mesh: &'a mut F7caMeshCheck<'a>,
@@ -52,18 +53,27 @@ pub(in super::super) fn validate_geometry_f7ca(
 pub(in super::super) fn validate_geometry_93f3(
     text: &[u32],
     user: &[u32; 32],
+    arguments: [u32; 4],
     published: Option<Range<u64>>,
     read: impl FnMut(u64, &mut [u8]) -> Result<(), String>,
     checks: F7caChecks<'_>,
 ) -> Result<GeometryPlan, String> {
     let selector = user[10];
-    crate::gfx::check_gs93f3_arguments(1, selector, [1, 1, 0, 0])?;
-    // The original zero selector bypasses the arena tag and compact list.
-    // Both indexed modes still require their exact retired list.
+    let points = arguments[0];
+    crate::gfx::check_gs93f3_arguments(points, selector, arguments)?;
+    // Selector zero bypasses the arena tag and compact list.
     if published.is_some() != (selector != 0) {
         return Err("GS93F3 compact list does not match its checked selector".into());
     }
-    validate_geometry(text, user, 1, published, read, checks, GeometryProgram::Gs93f3)
+    if selector & 0xf800_0000 == 0x5800_0000
+        && !published.as_ref().is_some_and(|range| {
+            range.start.is_multiple_of(4)
+                && range.end.checked_sub(range.start) == Some(GS93F3_FOLDED8_MEMBERS * 4)
+        })
+    {
+        return Err("GS93F3 requires its released eight-member folded list".into());
+    }
+    validate_geometry(text, user, points, published, read, checks, GeometryProgram::Gs93f3)
 }
 
 pub(in super::super) fn validate_geometry_74df(
@@ -74,13 +84,11 @@ pub(in super::super) fn validate_geometry_74df(
     read: impl FnMut(u64, &mut [u8]) -> Result<(), String>,
     checks: F7caChecks<'_>,
 ) -> Result<GeometryPlan, String> {
-    let single_compact_word = published.as_ref().is_some_and(|range| {
-        range.start.is_multiple_of(4) && range.end.checked_sub(range.start) == Some(4)
+    let compact_words = published.as_ref().is_some_and(|range| {
+        range.start.is_multiple_of(4) && matches!(range.end.checked_sub(range.start), Some(4 | 12))
     });
-    // The two captured draws launch one GFX point with the original two-bit shift
-    // but only one active folded member. Each compact lane clamps to word zero.
-    if arguments != [1, 1, 0, 0] || user[10] & 0xf800_0000 != 0x5800_0000 || !single_compact_word {
-        return Err("GS74DF requires one retired folded item and its exact point arguments".into());
+    if arguments != [1, 1, 0, 0] || user[10] & 0xf800_0000 != 0x5800_0000 || !compact_words {
+        return Err("GS74DF requires one point and its released folded items".into());
     }
     validate_geometry(text, user, 1, published, read, checks, GeometryProgram::Gs74df)
 }
@@ -96,6 +104,14 @@ fn validate_geometry(
 ) -> Result<GeometryPlan, String> {
     let selector = user[10];
     let grouped = selector != 0;
+    let folded8 = program == GeometryProgram::Gs93f3 && selector & 0xf800_0000 == 0x5800_0000;
+    let folded = program == GeometryProgram::Gs74df || folded8;
+    let compact_items = if folded {
+        let published = published.as_ref().ok_or("world draw needs its retired folded list")?;
+        (published.end - published.start) / 4
+    } else {
+        u64::from(points)
+    };
     let uv_control = if matches!(program, GeometryProgram::Gs93f3 | GeometryProgram::Gs74df) {
         0x24
     } else {
@@ -157,7 +173,10 @@ fn validate_geometry(
             if !selected.is_multiple_of(F7CA_COMPACT_BLOCK_WORDS) {
                 return Err("GSF7CA compact list does not start at an allocation block".into());
             }
-            let source = view.window(u64::from(selected) * 4, u64::from(points) * 4, 4)?;
+            if folded && u64::from(control >> 15) != compact_items {
+                return Err("world folded count differs from the released compact extent".into());
+            }
+            let source = view.window(u64::from(selected) * 4, compact_items * 4, 4)?;
             if source != published {
                 return Err("GSF7CA selected compact list differs from its retired producer".into());
             }
@@ -178,7 +197,10 @@ fn validate_geometry(
     let mesh_bytes = mesh_view.extent.end - mesh_view.extent.start;
     let packed_root = address([user[8], user[9]]);
     let packed_bytes = (packed_root >> 44) << 4;
-    if program == GeometryProgram::Gs74df && (mesh_bytes != 0x80 || packed_bytes != 0x2c0) {
+    if program == GeometryProgram::Gs74df
+        && compact_items == 1
+        && (mesh_bytes != 0x80 || packed_bytes != 0x2c0)
+    {
         return Err("GS74DF mesh and packed extents differ from the verified single-cluster layout".into());
     }
     if !(12..=MESH_BYTES_MAX).contains(&mesh_bytes)

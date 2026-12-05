@@ -1003,6 +1003,116 @@ pub fn tile_into(surface: &Surface, levels: &[Level], memory: &mut [u8]) -> Resu
     Ok(())
 }
 
+fn rgba8_render_target_layout(
+    surface: &Surface,
+    rgba_bytes: usize,
+    tiled_bytes: usize,
+) -> Result<Layout, String> {
+    if surface.mode != R_X_64KB
+        || surface.bytes != 4
+        || surface.texels != 1
+        || surface.depth != 1
+        || surface.layers != 1
+        || surface.levels != 1
+        || surface.volume
+    {
+        return Err("RGBA8 render target copy requires one 2D 64KB_R_X level".into());
+    }
+    let layout = Layout::new(surface)?;
+    if tiled_bytes as u64 != layout.total_size {
+        return Err(format!(
+            "guest tiled target needs {} bytes",
+            layout.total_size
+        ));
+    }
+    let mip = &layout.mips[0];
+    if rgba_bytes != mip.cols as usize * mip.rows as usize * 4 {
+        return Err("RGBA8 render target rows do not match its dimensions".into());
+    }
+    Ok(layout)
+}
+
+/// Writes tightly packed RGBA8 pixels to one complete 64KB_R_X render target.
+/// The destination's padding keeps its existing contents.
+pub fn tile_rgba8_render_target_into(
+    surface: &Surface,
+    rgba: &[u8],
+    memory: &mut [u8],
+) -> Result<(), String> {
+    let layout = rgba8_render_target_layout(surface, rgba.len(), memory.len())?;
+    visit_rgba8_render_target_rows(&layout, |row, block, y, xs| {
+        let tiled = &mut memory[block];
+        let (runs, tail) = rgba[row].as_chunks::<16>();
+        for (pixels, &x) in runs.iter().zip(xs) {
+            let at = x ^ y;
+            tiled[at..at + 16].copy_from_slice(pixels);
+        }
+        if !tail.is_empty() {
+            let at = xs[runs.len()] ^ y;
+            tiled[at..at + tail.len()].copy_from_slice(tail);
+        }
+    });
+    Ok(())
+}
+
+/// Reads one complete 64KB_R_X RGBA8 render target into tightly packed rows.
+/// Only logical pixels are copied from the guest allocation.
+pub fn detile_rgba8_render_target_into(
+    surface: &Surface,
+    memory: &[u8],
+    rgba: &mut [std::mem::MaybeUninit<u8>],
+) -> Result<(), String> {
+    let layout = rgba8_render_target_layout(surface, rgba.len(), memory.len())?;
+    visit_rgba8_render_target_rows(&layout, |row, block, y, xs| {
+        let tiled = &memory[block];
+        let (runs, tail) = rgba[row].as_chunks_mut::<16>();
+        for (pixels, &x) in runs.iter_mut().zip(xs) {
+            let at = x ^ y;
+            pixels.write_copy_of_slice(&tiled[at..at + 16]);
+        }
+        if !tail.is_empty() {
+            let at = xs[runs.len()] ^ y;
+            tail.write_copy_of_slice(&tiled[at..at + tail.len()]);
+        }
+    });
+    Ok(())
+}
+
+fn visit_rgba8_render_target_rows(
+    layout: &Layout,
+    mut visit: impl FnMut(std::ops::Range<usize>, std::ops::Range<usize>, usize, &[usize]),
+) {
+    let mip = &layout.mips[0];
+    let block = layout.block.as_ref().expect("RGBA8 render target block");
+    let row_bytes = mip.cols as usize * 4;
+    let block_bytes = block.size as usize;
+    let block_row_bytes = block.width as usize * 4;
+    let block_height = block.height as usize;
+    let columns = (mip.pitch / block.width) as usize;
+    let mask = block_bytes - 1;
+    // Four aligned pixels are contiguous in R_X. The same runs serve both
+    // directions and omit the padding to the right and below the image.
+    let x_swizzle: Vec<_> = (0..block.width)
+        .step_by(4)
+        .map(|x| layout.in_row(mip, block, x) as usize & mask)
+        .collect();
+    let y_swizzle: Vec<_> = (0..block.height)
+        .map(|y| layout.row_base(mip, block, y, 0) as usize & mask)
+        .collect();
+    for (band, start_y) in (0..mip.rows as usize).step_by(block_height).enumerate() {
+        let rows = (mip.rows as usize - start_y).min(block_height);
+        for column in 0..columns {
+            let start = (band * columns + column) * block_bytes;
+            let left = column * block_row_bytes;
+            let right = (left + block_row_bytes).min(row_bytes);
+            for (row, &y) in y_swizzle[..rows].iter().enumerate() {
+                let offset = (start_y + row) * row_bytes;
+                visit(offset + left..offset + right, start..start + block_bytes, y, &x_swizzle);
+            }
+        }
+    }
+}
+
 /// Plain levels as PS5 texture memory of the layout's total size, padding zero.
 pub fn tile(surface: &Surface, levels: &[Level]) -> Result<Vec<u8>, String> {
     let mut memory = vec![0; Layout::new(surface)?.total_size as usize];
@@ -1027,4 +1137,145 @@ fn combine(base: u64, part: u64, mask: u64) -> u64 {
 
 fn short(size: usize, at: usize, level: usize, x: usize, y: u32, z: u32) -> String {
     format!("element ({x}, {y}, {z}) of level {level} is at byte {at:#x}, beyond the {size:#x} bytes given")
+}
+
+#[cfg(test)]
+mod render_target_copy_tests {
+    use super::*;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    fn surface(width: u32, height: u32, pipe_bank_xor: u32) -> Surface {
+        Surface {
+            mode: R_X_64KB,
+            bytes: 4,
+            texels: 1,
+            width,
+            height,
+            depth: 1,
+            layers: 1,
+            levels: 1,
+            volume: false,
+            pipe_bank_xor,
+        }
+    }
+
+    fn pattern(size: usize) -> Vec<u8> {
+        (0..size)
+            .map(|i| (i ^ (i >> 5) ^ (i >> 11)) as u8)
+            .collect()
+    }
+
+    fn scalar_copy(surface: &Surface, rgba: &[u8], memory: &mut [u8]) {
+        let layout = Layout::new(surface).unwrap();
+        assert_eq!(memory.len() as u64, layout.total_size);
+        let level = Level {
+            width: surface.width,
+            height: surface.height,
+            cols: surface.width,
+            rows: surface.height,
+            slices: 1,
+            bytes: 4,
+            data: rgba.to_vec(),
+        };
+        tile_into(surface, &[level], memory).unwrap();
+    }
+
+    fn check(surface: &Surface) {
+        let rgba = pattern((surface.width * surface.height * 4) as usize);
+        let size = Layout::new(surface).unwrap().total_size as usize;
+        let mut expected = pattern(size);
+        let mut actual = expected.clone();
+        scalar_copy(surface, &rgba, &mut expected);
+        tile_rgba8_render_target_into(surface, &rgba, &mut actual).unwrap();
+        assert!(
+            actual == expected,
+            "{}x{}, XOR {:#x}",
+            surface.width,
+            surface.height,
+            surface.pipe_bank_xor
+        );
+        let mut recovered = Vec::with_capacity(rgba.len());
+        detile_rgba8_render_target_into(
+            surface,
+            &expected,
+            &mut recovered.spare_capacity_mut()[..rgba.len()],
+        )
+        .unwrap();
+        // The specialized detiler initialized the full logical image on success.
+        unsafe { recovered.set_len(rgba.len()) };
+        assert_eq!(recovered, rgba);
+    }
+
+    #[test]
+    fn rgba8_render_target_runs_match_scalar_swizzle_and_keep_padding() {
+        for xor in 0..=0xff {
+            check(&surface(5, 9, xor));
+        }
+        for (w, h) in [
+            (1, 1),
+            (2, 127),
+            (3, 128),
+            (4, 129),
+            (127, 129),
+            (128, 128),
+            (129, 127),
+            (257, 260),
+            (513, 257),
+        ] {
+            for xor in [0, 0x91, 0xcf] {
+                check(&surface(w, h, xor));
+            }
+        }
+    }
+
+    #[test]
+    fn rgba8_render_target_runs_require_complete_matching_views() {
+        let surface = surface(5, 9, 0xff);
+        let mut memory = vec![0xa5; 65536];
+        let rgba = [0; 5 * 9 * 4];
+        assert!(tile_rgba8_render_target_into(&surface, &rgba[..4], &mut memory).is_err());
+        assert!(tile_rgba8_render_target_into(&surface, &rgba, &mut memory[..65535]).is_err());
+        assert!(
+            tile_rgba8_render_target_into(&surface.with_mode(LINEAR), &rgba, &mut memory).is_err()
+        );
+        assert!(memory.iter().all(|&byte| byte == 0xa5));
+        let mut recovered = [std::mem::MaybeUninit::new(0x75); 5 * 9 * 4];
+        assert!(detile_rgba8_render_target_into(&surface, &memory[..65535], &mut recovered).is_err());
+        assert!(detile_rgba8_render_target_into(&surface, &memory, &mut recovered[..4]).is_err());
+        // Both calls rejected the shape before modifying the initialized sentinel bytes.
+        assert!(
+            recovered
+                .into_iter()
+                .all(|byte| unsafe { byte.assume_init() } == 0x75)
+        );
+    }
+
+    #[test]
+    #[ignore = "CPU 4K comparison and timing, run in release mode"]
+    fn compare_rgba8_render_target_copy_at_4k() {
+        let surface = surface(3840, 2160, 0);
+        let rgba = pattern((surface.width * surface.height * 4) as usize);
+        let size = Layout::new(&surface).unwrap().total_size as usize;
+        let mut scalar = vec![0xa5; size];
+        let mut grouped = scalar.clone();
+        let mut scalar_times = Vec::new();
+        let mut grouped_times = Vec::new();
+        for _ in 0..5 {
+            let start = Instant::now();
+            scalar_copy(&surface, black_box(&rgba), black_box(&mut scalar));
+            scalar_times.push(start.elapsed());
+            let start = Instant::now();
+            tile_rgba8_render_target_into(&surface, black_box(&rgba), black_box(&mut grouped))
+                .unwrap();
+            grouped_times.push(start.elapsed());
+        }
+        assert!(scalar == grouped);
+        scalar_times.sort_unstable();
+        grouped_times.sort_unstable();
+        eprintln!(
+            "3840x2160 RGBA8 CPU swizzle median: scalar {:?}, grouped {:?}",
+            scalar_times[2], grouped_times[2]
+        );
+    }
 }

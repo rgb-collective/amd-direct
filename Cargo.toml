@@ -6,6 +6,7 @@ description = "Research prototype: drive the Raphael RDNA2 iGPU through amdgpu's
 
 [dependencies]
 ash = "0.38"
+sha2 = "0.10.9"
 
 [profile.release]
 debug = true
