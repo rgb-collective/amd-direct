@@ -13,7 +13,7 @@ mod vflat_probe;
 mod vkref;
 
 // The instruction model, encoders and the raw amdgpu runtime are the library half of this crate.
-use amd_direct::{amdgpu, isa, pm4, sources};
+use amd_direct::{amdgpu, gfx, isa, pm4, sources};
 
 use amdgpu::{DOMAIN_GTT, Device, Wait};
 use std::time::Duration;
@@ -42,6 +42,20 @@ fn cmd_info() -> Result<(), String> {
     println!("family      {}", i.family);
     println!("shader      {} SE x {} SA, {} CUs active, wave size {}, max sclk {} MHz", i.num_se, i.sa_per_se, i.cu_active, i.wave_size, i.max_sclk_khz / 1000);
     println!("drm minor   {}", dev.drm_minor);
+    for ip in [amdgpu::IpType::Graphics, amdgpu::IpType::Compute] {
+        for instance in 0..dev.ip_count(ip)? {
+            let info = dev.ip_info(ip, instance)?;
+            println!(
+                "{ip:?} IP {instance}: {}.{}, discovery {:#x}, ring mask {:#x}, IB alignment {}/{} bytes",
+                info.major,
+                info.minor,
+                info.discovery_version,
+                info.available_rings,
+                info.ib_start_alignment,
+                info.ib_size_alignment
+            );
+        }
+    }
     Ok(())
 }
 
@@ -284,6 +298,19 @@ fn main() {
     }
     let r = match cmd {
         "info" => cmd_info(),
+        "gfx-smoke" => open().and_then(|dev| {
+            gfx::smoke(&dev)?;
+            println!("PASS: graphics-ring memory write and readback");
+            Ok(())
+        }),
+        "gfx-draw-smoke" => open().and_then(|dev| {
+            let frame = gfx::draw_smoke(&dev)?;
+            println!(
+                "PASS: {}×{} indexed hardware triangle",
+                frame.width, frame.height
+            );
+            Ok(())
+        }),
         "m1" => cmd_m1(),
         "sdwa-mov" => cmd_sdwa_mov(),
         "fixed-va" => cmd_fixed_va(),
@@ -333,7 +360,9 @@ fn main() {
         "isa-access" => isa::access::run(),
         "isa-check" => isa::check::check(),
         "extract" => cmd_extract(args.get(2).map(String::as_str).unwrap_or(SOURCES)),
-        other => Err(format!("unknown command {other}; use info | m1")),
+        other => Err(format!(
+            "unknown command {other}; use info | m1 | gfx-smoke | gfx-draw-smoke"
+        )),
     };
     if let Err(e) = r {
         eprintln!("{e}");

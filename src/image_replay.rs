@@ -23,6 +23,7 @@
 //! compared and shown through the T# the program stores with.
 
 use crate::replay::{Capture, GUEST_SIZE, GUEST_START, Range};
+use amd_direct::guest_texture::TSharp;
 use amd_direct::tile::{self, Format, Kind, Layout, Level, Surface};
 use std::collections::BTreeMap;
 
@@ -50,97 +51,6 @@ fn write_bytes(pages: &mut Pages, addr: u64, data: &[u8]) -> bool {
         }
     }
     true
-}
-
-/// A texture descriptor: eight dwords (SQ_IMG_RSRC_WORD0..7 of GFX10).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TSharp(pub [u32; 8]);
-
-impl TSharp {
-    /// All zero, or no base address: the slot is not bound.
-    pub fn is_null(&self) -> bool {
-        self.base_field() == 0
-    }
-    /// The 40-bit base address field as an address (words 0 and 1 bits 7:0, shifted left by 8).
-    /// For a surface in an X mode its low byte is the pipe-bank XOR, not address bits.
-    pub fn base_field(&self) -> u64 {
-        (((self.0[1] & 0xff) as u64) << 32 | self.0[0] as u64) << 8
-    }
-    pub fn format(&self) -> u32 {
-        self.0[1] >> 20 & 0x1ff
-    }
-    pub fn width(&self) -> u32 {
-        (self.0[1] >> 30 | (self.0[2] & 0xfff) << 2) + 1
-    }
-    pub fn height(&self) -> u32 {
-        (self.0[2] >> 14 & 0x3fff) + 1
-    }
-    pub fn dst_sel(&self) -> u32 {
-        self.0[3] & 0xfff
-    }
-    pub fn base_level(&self) -> u32 {
-        self.0[3] >> 12 & 0xf
-    }
-    pub fn last_level(&self) -> u32 {
-        self.0[3] >> 16 & 0xf
-    }
-    pub fn tile_mode(&self) -> u32 {
-        self.0[3] >> 20 & 0x1f
-    }
-    /// 8 1D, 9 2D, 10 3D, 11 cube, 12 1D array, 13 2D array, 14 and 15 multisampled.
-    pub fn ty(&self) -> u32 {
-        self.0[3] >> 28
-    }
-    /// Last depth plane of a 3D texture, last layer of an array or cube.
-    pub fn depth(&self) -> u32 {
-        self.0[4] & 0x1fff
-    }
-    pub fn base_array(&self) -> u32 {
-        self.0[4] >> 16 & 0x1fff
-    }
-    pub fn max_mip(&self) -> u32 {
-        self.0[5] >> 4 & 0xf
-    }
-    pub fn compression_en(&self) -> bool {
-        self.0[6] >> 21 & 1 != 0
-    }
-
-    /// The same descriptor over a copy of the texture at `base` in tile mode `mode`: base
-    /// address and SW_MODE replaced, WRITE_COMPRESS_ENABLE and COMPRESSION_EN cleared (the
-    /// copy has no metadata surface), every other field kept.
-    pub fn retargeted(&self, base: u64, mode: u32) -> TSharp {
-        let mut w = self.0;
-        w[0] = (base >> 8) as u32;
-        w[1] = w[1] & !0xff | (base >> 40) as u32 & 0xff;
-        w[3] = w[3] & !(0x1f << 20) | (mode & 0x1f) << 20;
-        w[6] &= !(3 << 20);
-        TSharp(w)
-    }
-
-    /// The texture's memory layout as the descriptor gives it. `levels` is the number of stored
-    /// levels, `layers` the number of stored layers where that is more than the view's last.
-    pub fn surface(&self, format: &Format, levels: u32, layers: u32) -> Result<Surface, String> {
-        let (w, h, mode) = (self.width(), self.height(), self.tile_mode());
-        let layers = layers.max(self.depth() + 1);
-        let mut s = match self.ty() {
-            8 => Surface::new_2d(mode, format, w, 1, 1, levels),
-            9 => Surface::new_2d(mode, format, w, h, 1, levels),
-            10 => Surface::new_3d(mode, format, w, h, self.depth() + 1, levels),
-            11 | 13 => Surface::new_2d(mode, format, w, h, layers, levels),
-            12 => Surface::new_2d(mode, format, w, 1, layers, levels),
-            14 | 15 => return Err("multisampled".into()),
-            t => return Err(format!("T# type {t}")),
-        };
-        if x_mode(mode) {
-            s.pipe_bank_xor = self.0[0] & 0xff;
-        }
-        Layout::new(&s)?;
-        Ok(s)
-    }
-}
-
-fn x_mode(mode: u32) -> bool {
-    matches!(mode, tile::Z_X_64KB | tile::R_X_64KB)
 }
 
 /// Where a plan says a descriptor or a table pointer is.
@@ -347,8 +257,11 @@ pub fn place(c: &Capture, shadow_mode: u32) -> Result<Vec<Resource>, String> {
         // The pipe-bank XOR of an X-mode surface is in the low byte of the base address field,
         // which is also the address the range is recorded at. Whether guest bytes then start at
         // the 64 KiB boundary or at that address is not defined by the capture contract.
-        if x_mode(guest.mode) && guest.pipe_bank_xor != 0 && before.layout.as_deref() == Some("guest") {
-            return Err(format!("image {id}: an X-mode T# with pipe-bank XOR {:#x} delivered as guest bytes: where they start is not defined", guest.pipe_bank_xor));
+        if guest.pipe_bank_xor != 0 && before.layout.as_deref() == Some("guest") {
+            return Err(format!(
+                "image {id}: an X-mode T# with pipe-bank XOR {:#x} delivered as guest bytes: where they start is not defined",
+                guest.pipe_bank_xor
+            ));
         }
         let written = img.access.contains('w');
         let view = TView { id, tsharp: t, format, read: img.access.contains('r'), written };
