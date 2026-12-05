@@ -1245,6 +1245,20 @@ pub(super) fn submit_color(
     ib.try_dwords()?[..stream.dw.len()].copy_from_slice(&stream.dw);
     let mut bound = vec![&ib, &marker];
     bound.extend_from_slice(buffers);
+    if device.defers() {
+        // The caller settles the device before its CPU reads the target.
+        unsafe {
+            context.submit_on_deferred(
+                &ring,
+                &ib,
+                stream.dw.len(),
+                &bound,
+                &marker,
+                NATIVE_FENCE_MARKER,
+            )
+        }?;
+        return Ok(Duration::ZERO);
+    }
     let completion = context.submit_on_and_wait(&ring, &ib, stream.dw.len(), &bound, TIMEOUT)?;
     let reset_flags = context.query_reset_flags()?;
     match completion {

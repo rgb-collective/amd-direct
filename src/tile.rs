@@ -1123,7 +1123,7 @@ pub fn detile_rgba8_render_target_into(
 /// gain nothing, because the copy is bound by memory bandwidth.
 fn tile_workers(tiled_bytes: usize, bands: usize) -> usize {
     const PARALLEL_BYTES: usize = 4 << 20;
-    const WORKERS: usize = 4;
+    const WORKERS: usize = 8;
     if tiled_bytes < PARALLEL_BYTES {
         return 1;
     }

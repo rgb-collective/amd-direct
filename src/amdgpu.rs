@@ -260,6 +260,29 @@ pub struct Device {
     dev_info: std::cell::OnceCell<[u8; 448]>,
     ip_counts: RefCell<BTreeMap<u32, u32>>,
     ip_infos: RefCell<BTreeMap<(u32, u32), IpInfo>>,
+    /// Wrappers of caller memory made by `wrap_user_anywhere`, most recently used last. Creating
+    /// one validates and maps every page (several milliseconds for a 33 MiB frame), and a frame
+    /// is drawn into many times, so the few most recent ones are kept.
+    user_wraps: RefCell<Vec<Rc<BufferStorage>>>,
+    /// While set, draws that support it leave their submission in `deferred` instead of
+    /// waiting for it, so the caller can prepare its next draw while the GPU works.
+    defer: Cell<bool>,
+    deferred: RefCell<Vec<Deferred>>,
+    /// One context for every deferred draw: the kernel runs a context's jobs in the order they
+    /// were submitted, which is what makes later draws see earlier ones.
+    ordered: RefCell<Option<Rc<ContextHandle>>>,
+    /// Read-only guest pages mapped at their guest address by draws that are still deferred.
+    /// Consecutive draws usually need the same pages with the same bytes, and one address can
+    /// be mapped only once, so a later draw shares the mapping of an unfinished one.
+    guest_pages: RefCell<Vec<(Rc<BufferStorage>, Vec<bool>)>>,
+}
+
+/// A submission whose completion has not been checked yet.
+struct Deferred {
+    job: Rc<PendingSubmission>,
+    /// Receives `expected` from the GPU when the job's last packet has run.
+    marker: Rc<BufferStorage>,
+    expected: u32,
 }
 
 impl Device {
@@ -284,6 +307,11 @@ impl Device {
             dev_info: Default::default(),
             ip_counts: RefCell::default(),
             ip_infos: RefCell::default(),
+            user_wraps: RefCell::default(),
+            defer: Cell::new(false),
+            deferred: RefCell::default(),
+            ordered: RefCell::default(),
+            guest_pages: RefCell::default(),
         })
     }
 
@@ -437,6 +465,66 @@ impl Device {
         self.alloc_at_with_contents(size, DOMAIN_GTT, Some(at), &[], GpuAccess::ReadOnly)
     }
 
+    /// Like `alloc_gpu_read_only_at` with `contents` uploaded, for deferred draws: if an
+    /// unfinished draw already mapped exactly these pages with the same bytes, its mapping is
+    /// returned. Fails if the pages are mapped with other bytes; the caller settles and retries.
+    ///
+    /// `uploads` are the captured byte runs as (offset in the mapping, bytes). Draws of one
+    /// submission capture the same guest memory, but each only the runs it reads; a later draw
+    /// adds its runs to the shared mapping where the earlier ones captured nothing, which no
+    /// unfinished draw reads, and must agree with them where they did.
+    pub(crate) fn guest_pages_at(
+        &self,
+        at: u64,
+        size: u64,
+        uploads: &[(usize, &[u8])],
+    ) -> Result<Buffer<'_>, String> {
+        self.collect_completed()?;
+        let mut pages = self.guest_pages.borrow_mut();
+        // Only this list still holds the mappings of retired draws: give their addresses back.
+        pages.retain(|(storage, _)| Rc::strong_count(storage) > 1);
+        if let Some((storage, captured)) = pages
+            .iter_mut()
+            .find(|(storage, _)| storage.region.va == at && storage.region.size == size)
+        {
+            // The mapping is CPU-visible for its whole life.
+            let mapped = unsafe { std::slice::from_raw_parts_mut(storage.cpu, size as usize) };
+            let agrees = uploads.iter().all(|&(offset, bytes)| {
+                bytes
+                    .iter()
+                    .zip(&mapped[offset..offset + bytes.len()])
+                    .zip(&captured[offset..offset + bytes.len()])
+                    .all(|((new, old), &captured)| !captured || new == old)
+            });
+            if !agrees {
+                return Err(format!(
+                    "guest pages at {at:#x} are mapped with other contents by an unfinished draw"
+                ));
+            }
+            for &(offset, bytes) in uploads {
+                mapped[offset..offset + bytes.len()].copy_from_slice(bytes);
+                captured[offset..offset + bytes.len()].fill(true);
+            }
+            return Ok(Buffer {
+                device: self,
+                storage: storage.clone(),
+            });
+        }
+        let mut buffer =
+            self.alloc_at_with_contents(size, DOMAIN_GTT, Some(at), &[], GpuAccess::ReadOnly)?;
+        let mut captured = vec![false; size as usize];
+        let mapped = buffer.try_bytes()?;
+        for &(offset, bytes) in uploads {
+            mapped[offset..offset + bytes.len()].copy_from_slice(bytes);
+            captured[offset..offset + bytes.len()].fill(true);
+        }
+        Rc::get_mut(&mut buffer.storage)
+            .expect("a new mapping has one owner")
+            .kept = true;
+        pages.push((buffer.storage.clone(), captured));
+        Ok(buffer)
+    }
+
     /// Uploads RDNA shader instructions with space for the instruction prefetcher.
     pub(crate) fn alloc_shader(&self, code: &[u32]) -> Result<Buffer<'_>, String> {
         const PREFETCH_PADDING_DWORDS: u64 = 64;
@@ -522,8 +610,40 @@ impl Device {
     ///
     /// # Safety
     /// Same contract as `wrap_user`.
+    ///
+    /// The wrapper is kept for later calls with the same memory. The kernel looks the pages up
+    /// again on every submission, so a kept wrapper follows the memory if it is remapped, and a
+    /// submission fails cleanly if it is gone.
     pub unsafe fn wrap_user_anywhere(&self, ptr: *mut u8, size: u64) -> Result<Buffer<'_>, String> {
-        unsafe { self.wrap_user_at(ptr, size, None) }
+        const KEPT: usize = 6;
+        self.collect_completed()?;
+        let mut kept = self.user_wraps.borrow_mut();
+        if let Some(at) = kept
+            .iter()
+            .position(|wrap| wrap.cpu == ptr && wrap.region.size == size)
+        {
+            let storage = kept.remove(at);
+            kept.push(storage.clone());
+            return Ok(Buffer {
+                device: self,
+                storage,
+            });
+        }
+        // Drop wrappers that overlap the new one: their memory was freed and laid out again.
+        kept.retain(|wrap| {
+            let (start, end) = (wrap.cpu.addr(), wrap.cpu.addr() + wrap.region.size as usize);
+            end <= ptr.addr() || start >= ptr.addr() + size as usize
+        });
+        if kept.len() >= KEPT {
+            kept.remove(0);
+        }
+        drop(kept);
+        let mut buffer = unsafe { self.wrap_user_at(ptr, size, None) }?;
+        Rc::get_mut(&mut buffer.storage)
+            .expect("a new wrapper has one owner")
+            .kept = true;
+        self.user_wraps.borrow_mut().push(buffer.storage.clone());
+        Ok(buffer)
     }
 
     unsafe fn wrap_user_at(
@@ -546,6 +666,99 @@ impl Device {
         storage.reserve(at)?;
         storage.map_gpu(GpuAccess::ReadWriteExecute)?;
         storage.finish(self)
+    }
+
+    /// Whether supporting draws currently leave their completion to `settle`.
+    pub fn defers(&self) -> bool {
+        self.defer.get()
+    }
+
+    /// Turns deferral on or off; returns the previous setting. Turning it off does not wait:
+    /// call `settle` before the CPU touches anything a deferred draw reads or writes.
+    pub fn set_defer(&self, defer: bool) -> bool {
+        self.defer.replace(defer)
+    }
+
+    pub fn has_deferred(&self) -> bool {
+        !self.deferred.borrow().is_empty()
+    }
+
+    /// How many draws await `settle`.
+    pub fn deferred_count(&self) -> usize {
+        self.deferred.borrow().len()
+    }
+
+    /// Whether an unfinished submission still uses caller memory that overlaps `bytes`. With
+    /// `besides_exact`, a wrapper of exactly `bytes` does not count: binding it again reuses that
+    /// wrapper, which only the GPU reads.
+    pub fn user_memory_in_flight(&self, bytes: &[u8], besides_exact: bool) -> Result<bool, String> {
+        self.collect_completed()?;
+        let (start, end) = (bytes.as_ptr().addr(), bytes.as_ptr().addr() + bytes.len());
+        Ok(self.user_wraps.borrow().iter().any(|wrap| {
+            let (from, to) = (wrap.cpu.addr(), wrap.cpu.addr() + wrap.region.size as usize);
+            Rc::strong_count(wrap) > 1
+                && from < end
+                && start < to
+                && !(besides_exact && from == start && to == end)
+        }))
+    }
+
+    /// The context shared by deferred draws.
+    pub fn ordered_context(&self) -> Result<Context<'_>, String> {
+        if let Some(handle) = &*self.ordered.borrow() {
+            return Ok(Context {
+                dev: self,
+                handle: handle.clone(),
+            });
+        }
+        let context = self.context()?;
+        *self.ordered.borrow_mut() = Some(context.handle.clone());
+        Ok(context)
+    }
+
+    /// Waits for every deferred draw and checks each the way a waiting draw checks itself:
+    /// fence signaled, end marker written, context not reset. Reports the first failure after
+    /// waiting for all of them, so no draw is left running when this returns `Ok`.
+    pub fn settle(&self, timeout: Duration) -> Result<(), String> {
+        let timeout_ns = fence_timeout_ns(timeout)?;
+        let deferred = std::mem::take(&mut *self.deferred.borrow_mut());
+        if !deferred.is_empty() {
+            crate::trace::event("settle", &format!("\"draws\":{}", deferred.len()));
+        }
+        let mut failure = None;
+        for Deferred {
+            job,
+            marker,
+            expected,
+        } in deferred
+        {
+            let outcome = job.wait_ns(timeout_ns).and_then(|wait| {
+                let mut flags = 0;
+                check(
+                    unsafe { amdgpu_cs_query_reset_state2(job._context.ctx, &mut flags) },
+                    "context reset state",
+                )?;
+                // The marker is CPU-mapped for the buffer's whole life and the job has retired.
+                let written = unsafe { marker.cpu.cast::<u32>().read_volatile() };
+                match wait {
+                    Wait::Done(_) if flags == 0 && written == expected => Ok(()),
+                    _ => Err(format!(
+                        "deferred draw did not complete cleanly ({wait:?}, reset flags {flags:#x}, marker {written:#x})"
+                    )),
+                }
+            });
+            if let Err(error) = outcome {
+                failure.get_or_insert(error);
+            }
+        }
+        let retired = self.collect_completed();
+        self.guest_pages.borrow_mut().clear();
+        if let Some(error) = failure {
+            // A context that saw a reset rejects every later submission.
+            self.ordered.borrow_mut().take();
+            return Err(error);
+        }
+        retired.map(|_| ())
     }
 
     pub fn context(&self) -> Result<Context<'_>, String> {
@@ -595,13 +808,20 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
+        self.deferred.get_mut().clear();
         let _ = self.drain(Duration::from_secs(2));
-        if !self.pending.get_mut().is_empty() {
+        if self.pending.get_mut().is_empty() {
+            self.guest_pages.get_mut().clear();
+            self.user_wraps.get_mut().clear();
+        } else {
             // If libdrm cannot confirm completion, do not unmap or reuse live ranges. Leave
             // those allocations to DRM file teardown instead of issuing per-buffer VA changes.
             self.teardown.set(true);
             self.pending.get_mut().clear();
+            self.guest_pages.get_mut().clear();
+            self.user_wraps.get_mut().clear();
         }
+        self.ordered.get_mut().take();
         unsafe { amdgpu_device_deinitialize(self.dev) };
     }
 }
@@ -746,6 +966,9 @@ struct BufferStorage {
     cpu: *mut u8,
     cpu_mapped: bool,
     kms: u32,
+    /// Also held by one of the device's lists: kept user-memory wrappers, or guest pages shared
+    /// by deferred draws.
+    kept: bool,
 }
 
 impl BufferStorage {
@@ -761,6 +984,7 @@ impl BufferStorage {
             cpu: null_mut(),
             cpu_mapped: false,
             kms: 0,
+            kept: false,
         }
     }
 
@@ -908,9 +1132,10 @@ impl Drop for BufferStorage {
 
 impl Buffer<'_> {
     fn require_cpu_access(&self) -> Result<(), String> {
-        if Rc::strong_count(&self.storage) != 1 {
+        let owners = 1 + usize::from(self.storage.kept);
+        if Rc::strong_count(&self.storage) != owners {
             self.device.collect_completed()?;
-            if Rc::strong_count(&self.storage) != 1 {
+            if Rc::strong_count(&self.storage) != owners {
                 return Err(format!(
                     "GPU submission still owns buffer at {:#x}",
                     self.va
@@ -918,6 +1143,18 @@ impl Buffer<'_> {
             }
         }
         Ok(())
+    }
+
+    /// True for a kept wrapper of caller memory while draws leave their completion to
+    /// `Device::settle`: the GPU may still be writing it, and the caller reads it after settling.
+    pub fn deferred(&self) -> bool {
+        self.storage.kept && self.device.defers()
+    }
+
+    /// True while a submission that has not retired uses this buffer.
+    pub fn in_flight(&self) -> Result<bool, String> {
+        self.device.collect_completed()?;
+        Ok(Rc::strong_count(&self.storage) != 1 + usize::from(self.storage.kept))
     }
 
     /// The address of the CPU view, for callers that must tell wrapped user memory from a copy.
@@ -1189,7 +1426,11 @@ impl<'d> Context<'d> {
                 });
             }
             if mappings.insert(Rc::as_ptr(&buffer.storage)) {
-                buffer.require_cpu_access()?;
+                // A kept wrapper of caller memory may still be in flight: deferred draws into
+                // the same image follow each other without waiting.
+                if !(buffer.storage.kept && self.dev.defers()) {
+                    buffer.require_cpu_access()?;
+                }
                 retained.push(buffer.storage.clone());
             }
         }
@@ -1254,6 +1495,35 @@ impl<'d> Context<'d> {
         self.query_reset_flags().unwrap_or(0)
     }
 
+    /// Submits like `submit_on` and leaves the completion checks to `Device::settle`.
+    /// `marker` must be a buffer of the submission that the stream's last packet sets to
+    /// `expected`.
+    ///
+    /// # Safety
+    /// Same contract as `submit_on`. In addition, everything the submission reads or writes,
+    /// caller memory wrapped as buffers included, must stay valid and untouched by the CPU
+    /// until `settle` returns.
+    pub unsafe fn submit_on_deferred(
+        &self,
+        ring: &Ring<'_>,
+        ib: &Buffer,
+        ib_dwords: usize,
+        bos: &[&Buffer],
+        marker: &Buffer,
+        expected: u32,
+    ) -> Result<(), String> {
+        if marker.storage.cpu.is_null() || marker.size < 4 {
+            return Err("deferred submission needs a CPU-visible marker".into());
+        }
+        let submission = unsafe { self.submit_on(ring, ib, ib_dwords, bos) }?;
+        self.dev.deferred.borrow_mut().push(Deferred {
+            job: submission.pending.clone(),
+            marker: marker.storage.clone(),
+            expected,
+        });
+        Ok(())
+    }
+
     pub fn query_reset_flags(&self) -> Result<u64, String> {
         let mut f = 0;
         check(
@@ -1299,6 +1569,7 @@ mod tests {
             cpu: null_mut(),
             cpu_mapped: false,
             kms: 0,
+            kept: false,
         });
         let weak = Rc::downgrade(&storage);
         let job = PendingSubmission {

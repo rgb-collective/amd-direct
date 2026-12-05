@@ -96,15 +96,29 @@ impl<'d> GuestResources<'d> {
         let mut mappings = Vec::with_capacity(plan.len());
         for group in plan {
             let start = group.pages.start;
-            let mut buffer = device
-                .alloc_gpu_read_only_at(group.pages.end - start, start)
-                .map_err(|error| {
-                    format!(
-                        "map guest shader pages {:#x}..{:#x}: {error}",
-                        group.pages.start, group.pages.end
-                    )
-                })?;
-            group.upload(buffer.try_bytes()?);
+            let describe = |error| {
+                format!(
+                    "map guest shader pages {:#x}..{:#x}: {error}",
+                    group.pages.start, group.pages.end
+                )
+            };
+            let buffer = if device.defers() {
+                // An unfinished draw may hold these pages at this address; share its mapping.
+                let uploads: Vec<_> = group
+                    .uploads
+                    .iter()
+                    .map(|upload| ((upload.range.start - start) as usize, upload.bytes))
+                    .collect();
+                device
+                    .guest_pages_at(start, group.pages.end - start, &uploads)
+                    .map_err(describe)?
+            } else {
+                let mut buffer = device
+                    .alloc_gpu_read_only_at(group.pages.end - start, start)
+                    .map_err(describe)?;
+                group.upload(buffer.try_bytes()?);
+                buffer
+            };
             mappings.push(Mapping {
                 buffer,
                 captured: group.captured,
