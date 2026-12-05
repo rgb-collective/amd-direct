@@ -9,7 +9,7 @@
 //!   unchanged. The proof allows a zero fourth word or the audited opaque-white red sample.
 //! - Full-dword SDWA v_mov_b32 negation of a VGPR or VCC_LO becomes a sign-bit XOR.
 //! For the direct-drive executor only (`lower_permissive`):
-//! - 128-bit accesses to shader-local memory become pairs of 64-bit accesses.
+//! - 128-bit and 96-bit accesses to shader-local memory become 64-bit and 32-bit accesses.
 //! - Flat accesses get their address moved from the PS5's scratch and shader-local memory windows
 //!   to the ones the Linux driver sets up.
 //! Positions change when MADs split, so layout.rs re-targets branches and PC-relative addresses.
@@ -270,6 +270,46 @@ fn paired_local_access(inst: &Inst) -> Option<Inst> {
     Some(native)
 }
 
+/// A 96-bit access to shader-local memory, or a 128-bit one whose offset has no paired form, as
+/// two narrower accesses to the same bytes. A read fills the half that holds the address
+/// register last, because the second access still reads that register.
+fn split_local_access(inst: &Inst) -> Option<[Inst; 2]> {
+    const DS_WRITE_B32: u16 = 0x0d;
+    const DS_READ_B32: u16 = 0x36;
+    const DS_WRITE_B64: u16 = 0x4d;
+    const DS_READ_B64: u16 = 0x76;
+    const DS_WRITE_B96: u16 = 0xde;
+    const DS_READ_B96: u16 = 0xfe;
+    if inst.format != Format::Ds || inst.get("gds") != 0 {
+        return None;
+    }
+    let (read, upper) = match inst.op {
+        DS_WRITE_B128 => (false, DS_WRITE_B64),
+        DS_WRITE_B96 => (false, DS_WRITE_B32),
+        DS_READ_B128 => (true, DS_READ_B64),
+        DS_READ_B96 => (true, DS_READ_B32),
+        _ => return None,
+    };
+    let offset = inst.get("offset0") | inst.get("offset1") << 8;
+    if offset + 8 > 0xffff {
+        return None;
+    }
+    let part = |op: u16, at: u32, register: u32| {
+        let mut part = inst.clone();
+        part.op = op;
+        part.set("op", u32::from(op));
+        part.set("offset0", at & 0xff);
+        part.set("offset1", at >> 8);
+        part.set(if read { "vdst" } else { "data0" }, register);
+        part
+    };
+    let first = inst.get(if read { "vdst" } else { "data0" });
+    let low = part(if read { DS_READ_B64 } else { DS_WRITE_B64 }, offset, first);
+    let high = part(upper, offset + 8, first + 2);
+    let address = inst.get("addr");
+    Some(if read && (address == first || address == first + 1) { [high, low] } else { [low, high] })
+}
+
 /// A flat access with its address moved between memory windows. A flat address whose high dword
 /// is 0x7000_0000 names the wave's scratch on the PS5 and one whose high dword is 0x8000_0000
 /// names shader-local memory. The Linux driver puts those windows at 0x1000_0000 and 0x2000_0000
@@ -382,11 +422,15 @@ fn lower_inner(
                     windowed += 1;
                     sequence.iter().for_each(|p| p.encode(&mut w));
                 }
-                None => normalize_single(i, proof.is_some() || permissive, gs9302)
+                None => match normalize_single(i, proof.is_some() || permissive, gs9302)
                     .or_else(|| permissive.then(|| paired_local_access(i)).flatten())
-                    .as_ref()
-                    .unwrap_or(i)
-                    .encode(&mut w),
+                {
+                    Some(single) => single.encode(&mut w),
+                    None => match permissive.then(|| split_local_access(i)).flatten() {
+                        Some(parts) => parts.iter().for_each(|p| p.encode(&mut w)),
+                        None => i.encode(&mut w),
+                    },
+                },
             },
         }
         pieces.push(w);
@@ -531,6 +575,52 @@ mod tests {
     // Authored fixture: image_sample_a v[4:7], v[0:1], s[0:7], s[8:11], 2D, dmask 0xf.
     const SAMPLE: [u32; 2] = [SAMPLE_2D_RGBA | 1, 0x0040_0400];
     const END: u32 = 0xbf81_0000;
+
+    /// The lowered program up to its s_endpgm.
+    fn permissive(code: &[u32]) -> Vec<u32> {
+        let lowered = lower_permissive(code).unwrap().code;
+        let end = lowered.iter().position(|&w| w == END).unwrap();
+        lowered[..end].to_vec()
+    }
+
+    #[test]
+    fn pairs_wide_local_accesses() {
+        // ds_write_b128 v7, v[1:4] becomes ds_write2_b64 v7, v[1:2], v[3:4] offset1:1.
+        assert_eq!(permissive(&[0xdb7c_0000, 0x0000_0107, END]), [0xd938_0100, 0x0003_0107]);
+        // ds_read_b128 v[10:13], v7 becomes ds_read2_b64 v[10:13], v7 offset1:1.
+        assert_eq!(permissive(&[0xdbfc_0000, 0x0a00_0007, END]), [0xd9dc_0100, 0x0a00_0007]);
+    }
+
+    #[test]
+    fn splits_wide_local_accesses_without_a_paired_form() {
+        // ds_read_b96 v[10:12], v7 offset:4 becomes ds_read_b64 v[10:11] and ds_read_b32 v12.
+        assert_eq!(
+            permissive(&[0xdbf8_0004, 0x0a00_0007, END]),
+            [0xd9d8_0004, 0x0a00_0007, 0xd8d8_000c, 0x0c00_0007]
+        );
+        // ds_read_b128 v[10:13], v10 offset:4 reads v[12:13] first, as v10 is the address.
+        assert_eq!(
+            permissive(&[0xdbfc_0004, 0x0a00_000a, END]),
+            [0xd9d8_000c, 0x0c00_000a, 0xd9d8_0004, 0x0a00_000a]
+        );
+    }
+
+    #[test]
+    fn moves_flat_addresses_between_windows() {
+        // flat_store_dword v[4:5], v3 stores through v[6:7], built from v[4:5].
+        assert_eq!(
+            permissive(&[0xdc70_0000, 0x007d_0304, END]),
+            [
+                0xd516_0007, 0x0002_0a9e, // v_lshrrev_b32 v7, 30, v5
+                0xd513_0007, 0x0002_0e81, // v_min_u32 v7, 1, v7
+                0xd569_0007, 0x0001_ff07, 0x6000_0000, // v_mul_lo_u32 v7, v7, 0x60000000
+                0xd526_0007, 0x0002_0f05, // v_sub_nc_u32 v7, v5, v7
+                0xd581_0006, 0x0000_0104, // v_mov_b32 v6, v4
+                0xdc70_0000, 0x007d_0306, // flat_store_dword v[6:7], v3
+            ]
+        );
+        assert_eq!(lower_permissive(&[0xdc70_0000, 0x007d_0304, END]).unwrap().vgprs, 8);
+    }
 
     #[test]
     fn normalizes_in_place_full_dword_sdwa_negate() {
