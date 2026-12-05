@@ -255,6 +255,8 @@ pub struct Direct {
     ctx: CtxH,
     guest: BTreeMap<u64, (u64, u32)>,
     follow_host: bool,
+    sync_seq: u32,
+    synced_at: usize,
     guard: Option<(unsafe extern "C" fn() -> bool, unsafe extern "C" fn())>,
     own: Vec<OwnBo>,
     ib: OwnBo,
@@ -515,6 +517,8 @@ impl Direct {
             ctx,
             guest: BTreeMap::new(),
             follow_host: false,
+            sync_seq: 0,
+            synced_at: 0,
             guard: None,
             own: Vec::new(),
             ib: OwnBo { va: 0, size: 0, cpu: null_mut(), kms: 0 },
@@ -862,7 +866,7 @@ impl Direct {
         // The kernel gives one submission a few seconds before it resets the GPU, so a long
         // stretch of launches goes out in several.
         let launched = self.stats.draws + self.stats.dispatches - self.launched_at_flush;
-        if self.stream.len() + dwords + 64 > IB_DWORDS || launched >= self.launch_limit {
+        if self.stream.len() + dwords + 160 > IB_DWORDS || launched >= self.launch_limit {
             self.flush()?;
         }
         if self.stream.is_empty() {
@@ -874,6 +878,7 @@ impl Direct {
     /// Starts an indirect buffer from the context's clear state and the allocation limits that
     /// belong to this GPU, not to the guest.
     fn begin(&mut self) {
+        self.synced_at = usize::MAX;
         self.emitted = Default::default();
         self.raw(&[0xc001_2800, 0x8000_0000, 0x8000_0000]); // CONTEXT_CONTROL
         self.raw(&[0xc000_1200, 0]); // CLEAR_STATE
@@ -959,11 +964,16 @@ impl Direct {
     }
 
     /// Orders everything emitted so far before what follows: outstanding shaders finish, color
-    /// and depth metadata is written out and every cache level is invalidated.
+    /// and depth pixels and their metadata are written out to memory, and every cache level is
+    /// invalidated. The command processor waits for that before it goes on, as a reader of a
+    /// surface that was just drawn must.
     pub fn sync(&mut self) {
-        if self.stream.is_empty() {
+        if self.stream.is_empty() || self.synced_at == self.stream.len() {
             return;
         }
+        self.sync_seq = self.sync_seq.wrapping_add(1).max(1);
+        let at = self.marker.va + 8;
+        let (lo, hi) = (at as u32, (at >> 32) as u32);
         self.raw(&[
             0xc000_4600,
             0x407, // CS_PARTIAL_FLUSH
@@ -973,6 +983,21 @@ impl Direct {
             0x2e, // FLUSH_AND_INV_CB_META
             0xc000_4600,
             0x2c, // FLUSH_AND_INV_DB_META
+            0xc006_4900, // RELEASE_MEM: flush and invalidate CB and DB data, GL2 writeback
+            0x0070_3514,
+            0x2300_0000,
+            lo,
+            hi,
+            self.sync_seq,
+            0,
+            0,
+            0xc005_3c00, // WAIT_REG_MEM until that flush has written its sequence number
+            0x13,
+            lo,
+            hi,
+            self.sync_seq,
+            u32::MAX,
+            4,
             0xc006_5800, // ACQUIRE_MEM over the whole address space
             0,
             0xffff_ffff,
@@ -981,7 +1006,17 @@ impl Direct {
             0,
             10,
             0x0000_c3b1,
+            0xc000_4200, // PFP_SYNC_ME
+            0,
         ]);
+        self.synced_at = self.stream.len();
+    }
+
+    /// A point the guest's stream orders its work at.
+    pub fn barrier(&mut self) -> Result<(), String> {
+        self.room(48)?;
+        self.sync();
+        Ok(())
     }
 
     fn bind_programs(&mut self, programs: &[Program<'_>]) -> Result<Vec<(u32, u32, u32, bool)>, String> {
@@ -1313,6 +1348,7 @@ impl Direct {
         width: u32,
         height: u32,
         sw_mode: u32,
+        meta: Option<(u64, u32)>,
         out: &mut [u32],
     ) -> Result<(), String> {
         if width == 0 || height == 0 || width > 16384 || height > 16384 {
@@ -1348,8 +1384,9 @@ impl Direct {
             0x204 | ((sw_mode & 0x1f) << 20) | (9 << 28),
             0,
             7 << 20,
-            0,
-            0,
+            // Compressed color is read through its metadata, as the producer wrote it.
+            meta.map_or(0, |(va, bits)| (bits & 0x00ff_8000) | ((va >> 8) as u32 & 0xff) << 24),
+            meta.map_or(0, |(va, _)| (va >> 16) as u32),
             self.own[output].va as u32,
             (self.own[output].va >> 32) as u32,
             pitch,
