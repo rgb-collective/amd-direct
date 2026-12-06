@@ -1789,11 +1789,21 @@ impl Direct {
         }
         let (code_va, params, output) = self.reader.unwrap();
         let address = base_va >> 8;
+        // Wider elements are read a channel at a time: bits 8.. of the mode name the image format
+        // to read through and bits 20.. the channel that lands in the output word.
+        let format = match (sw_mode >> 8) & 0x1ff {
+            0 => 20,
+            other => other,
+        };
+        let channel = match (sw_mode >> 20) & 7 {
+            0 => 4,
+            other => other,
+        };
         let table = [
             address as u32,
-            ((address >> 32) as u32 & 0xff) | (20 << 20) | (((width - 1) & 3) << 30),
+            ((address >> 32) as u32 & 0xff) | (format << 20) | (((width - 1) & 3) << 30),
             ((width - 1) >> 2) | ((height - 1) << 14),
-            0x204 | ((sw_mode & 0x1f) << 20) | (9 << 28),
+            0x200 | channel | ((sw_mode & 0x1f) << 20) | (9 << 28),
             0,
             7 << 20,
             // Compressed color is read through its metadata, as the producer wrote it.
