@@ -266,6 +266,27 @@ struct Lowered {
 
 /// What launches cost on this GPU, learned as they run, so that work is cut into submissions the
 /// kernel does not take for a hang (it resets the GPU when one runs longer than its limit).
+/// `NEO_DIRECT_PROFILE=<submissions>`: the GPU writes its clock after every launch and ordering
+/// point, and the time between two readings is charged to what ran between them. A report goes
+/// to stderr every that many submissions.
+struct Profile {
+    va: u64,
+    cpu: *mut u64,
+    /// What each clock reading of the submission being built comes after.
+    keys: Vec<u64>,
+    /// The launch emitted last, not yet followed by a reading.
+    pending: Option<u64>,
+    totals: HashMap<u64, (u64, u64)>,
+    labels: HashMap<u64, String>,
+    submits: u64,
+    wall_ns: u64,
+    every: u64,
+}
+
+const PROFILE_SLOTS: usize = 16384;
+const PROFILE_START: u64 = 0;
+const PROFILE_SYNC: u64 = 1;
+
 #[derive(Default)]
 struct Pace {
     /// Nanoseconds per unit of work by program: a unit is a thread for a dispatch with known
@@ -334,6 +355,9 @@ pub struct Direct {
     /// Programs reported as using too much shader-local memory to spread.
     unspread: HashSet<u64>,
     pace: Pace,
+    profile: Option<Profile>,
+    /// The key `pace_launch` was last asked about.
+    pace_last: u64,
     /// The programs bound for draws, by stage register, as one key for `pace`.
     bound: BTreeMap<u32, u64>,
     /// Start of the register packet that may still be extended, with its bank and first offset.
@@ -604,11 +628,13 @@ impl Direct {
                     * 1e6,
                 ..Default::default()
             },
+            profile: None,
+            pace_last: 0,
             bound: BTreeMap::new(),
             launch_limit: std::env::var("NEO_DIRECT_LAUNCHES_PER_SUBMIT")
                 .ok()
                 .and_then(|value| value.parse().ok())
-                .unwrap_or(512),
+                .unwrap_or(8192),
             spread_local_memory: std::env::var("NEO_DIRECT_LDS_SPREAD").map_or(true, |value| value != "0"),
             unspread: HashSet::new(),
             lds_cus: std::env::var("NEO_DIRECT_LDS_CUS")
@@ -622,6 +648,21 @@ impl Direct {
         };
         direct.ib = direct.alloc((IB_DWORDS * 4) as u64)?;
         direct.marker = direct.alloc(PAGE)?;
+        if let Some(every) = std::env::var("NEO_DIRECT_PROFILE").ok().and_then(|value| value.parse::<u64>().ok()) {
+            let bo = direct.alloc((PROFILE_SLOTS * 8) as u64)?;
+            direct.profile = Some(Profile {
+                va: bo.va,
+                cpu: bo.cpu.cast(),
+                keys: Vec::new(),
+                pending: None,
+                totals: HashMap::new(),
+                labels: HashMap::from([(PROFILE_SYNC, "ordering point".to_string())]),
+                submits: 0,
+                wall_ns: 0,
+                every: every.max(1),
+            });
+            direct.own.push(bo);
+        }
         Ok(direct)
     }
 
@@ -1093,11 +1134,88 @@ impl Direct {
         self.raw(&[pkt3(IT_SET_SH_REG_INDEX, 2, false), offset | index << 28, value]);
     }
 
+    /// Has the GPU write its clock once everything emitted so far has left the pipeline.
+    fn profile_stamp(&mut self, key: u64) {
+        let Some(profile) = &mut self.profile else { return };
+        if profile.keys.len() >= PROFILE_SLOTS || self.stream.is_empty() {
+            return;
+        }
+        let at = profile.va + 8 * profile.keys.len() as u64;
+        profile.keys.push(key);
+        // RELEASE_MEM at the bottom of the pipe, writing the 64-bit GPU clock.
+        self.raw(&[0xc006_4900, 0x0000_0528, 0x6300_0000, at as u32, (at >> 32) as u32, 0, 0, 0]);
+    }
+
+    /// A reading after the launch emitted last, if none followed it yet.
+    fn profile_close(&mut self) {
+        if let Some(key) = self.profile.as_mut().and_then(|profile| profile.pending.take()) {
+            self.profile_stamp(key);
+        }
+    }
+
+    /// Called where a launch is about to be emitted into the stream.
+    fn profile_open(&mut self, label: impl FnOnce() -> String) {
+        let key = self.pace_last;
+        let Some(profile) = &mut self.profile else { return };
+        profile.labels.entry(key).or_insert_with(label);
+        if profile.keys.is_empty() {
+            self.profile_stamp(PROFILE_START);
+        }
+        if let Some(profile) = &mut self.profile {
+            profile.pending = Some(key);
+        }
+    }
+
+    fn profile_collect(&mut self, wall_ns: u64) {
+        let Some(profile) = &mut self.profile else { return };
+        let mut last = 0u64;
+        for (slot, &key) in profile.keys.iter().enumerate() {
+            let now = unsafe { profile.cpu.add(slot).read_volatile() };
+            if slot != 0 && last != 0 && now >= last {
+                let total = profile.totals.entry(key).or_default();
+                total.0 += now - last;
+                total.1 += 1;
+            }
+            last = now;
+        }
+        profile.keys.clear();
+        profile.pending = None;
+        profile.submits += 1;
+        profile.wall_ns += wall_ns;
+        if profile.submits < profile.every {
+            return;
+        }
+        let ticks: u64 = profile.totals.values().map(|total| total.0).sum();
+        let mut rows: Vec<(u64, u64, u64)> = profile.totals.iter().map(|(&key, &(ticks, count))| (ticks, count, key)).collect();
+        rows.sort_unstable_by(|a, b| b.cmp(a));
+        eprintln!(
+            "direct profile: {} submissions, {:.1} ms waited, {} clock ticks in {} readings",
+            profile.submits,
+            profile.wall_ns as f64 / 1e6,
+            ticks,
+            rows.iter().map(|row| row.1).sum::<u64>()
+        );
+        for &(row_ticks, count, key) in rows.iter().take(40) {
+            eprintln!(
+                "direct profile: {:5.1}% {:7} x {:9.0} ticks  {}",
+                row_ticks as f64 * 100.0 / ticks.max(1) as f64,
+                count,
+                row_ticks as f64 / count.max(1) as f64,
+                profile.labels.get(&key).map_or("?", String::as_str)
+            );
+        }
+        profile.totals.clear();
+        profile.submits = 0;
+        profile.wall_ns = 0;
+    }
+
     /// Accounts for a launch that is about to be emitted. A program not yet timed runs in a
     /// submission of its own: the caller flushes right after emitting it when this returns true.
     /// Otherwise the submission being built is cut first if the launch would take it past the
     /// target duration.
     fn pace_launch(&mut self, program: u64, units: f64) -> Result<bool, String> {
+        self.profile_close();
+        self.pace_last = program;
         let units = units.max(1.0);
         let Some(&rate) = self.pace.rates.get(&program) else {
             if self.work {
@@ -1225,7 +1343,11 @@ impl Direct {
         } else {
             false
         };
-        self.room(words.len() + 8)?;
+        self.room(words.len() + 24)?;
+        if work && self.profile.is_some() {
+            let bound: Vec<String> = self.bound.values().map(|hash| format!("{hash:016x}")).collect();
+            self.profile_open(|| format!("draw {}", bound.join(" ")));
+        }
         self.raw(words);
         if work {
             self.work = true;
@@ -1299,6 +1421,7 @@ impl Direct {
         if self.stream.is_empty() || !self.unsynced {
             return;
         }
+        self.profile_close();
         self.sync_seq = self.sync_seq.wrapping_add(1).max(1);
         let at = self.marker.va + 8;
         let (lo, hi) = (at as u32, (at >> 32) as u32);
@@ -1338,6 +1461,7 @@ impl Direct {
             0,
         ]);
         self.unsynced = false;
+        self.profile_stamp(PROFILE_SYNC);
     }
 
     /// Passes through a guest packet that makes the pipeline write memory, such as a dump of the
@@ -1470,6 +1594,11 @@ impl Direct {
             ComputeLaunch::Indirect { .. } => self.pace_launch(dispatch.program.hash ^ 0x696e_6469_7265_6374, 1.0)?,
         };
         self.room(96)?;
+        if self.profile.is_some() {
+            let hash = dispatch.program.hash;
+            let indirect = matches!(dispatch.launch, ComputeLaunch::Indirect { .. });
+            self.profile_open(|| format!("dispatch {hash:016x}{}", if indirect { " indirect" } else { "" }));
+        }
         for axis in 0..3 {
             self.set(BANK_SH, SH_COMPUTE_START_X + axis as u32, dispatch.start[axis]);
         }
@@ -1563,6 +1692,7 @@ impl Direct {
             return Ok(());
         }
         self.sync();
+        self.profile_close();
         let (lo, hi) = (self.marker.va as u32, (self.marker.va >> 32) as u32);
         self.raw(&[
             0xc006_4900, // RELEASE_MEM: bottom of pipe, GL2 writeback, 32-bit marker
@@ -1729,6 +1859,7 @@ impl Direct {
         self.stats.submits += 1;
         self.stats.gpu_ns += elapsed.as_nanos() as u64;
         self.pace_learn(elapsed.as_nanos() as f64);
+        self.profile_collect(elapsed.as_nanos() as u64);
         let mut reset = 0u64;
         unsafe { amdgpu_cs_query_reset_state2(self.ctx, &mut reset) };
         let marker = unsafe { self.marker.cpu.cast::<u32>().read_volatile() };
