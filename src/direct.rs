@@ -1340,6 +1340,16 @@ impl Direct {
         self.unsynced = false;
     }
 
+    /// Passes through a guest packet that makes the pipeline write memory, such as a dump of the
+    /// depth sample counters: the next ordering point waits for it like for a draw.
+    pub fn event(&mut self, words: &[u32]) -> Result<(), String> {
+        self.room(words.len() + 8)?;
+        self.raw(words);
+        self.work = true;
+        self.unsynced = true;
+        Ok(())
+    }
+
     /// A point the guest's stream orders its work at.
     pub fn barrier(&mut self) -> Result<(), String> {
         self.room(48)?;
