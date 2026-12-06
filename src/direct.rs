@@ -412,6 +412,19 @@ const SH_COMPUTE_STATIC_THREAD_MGMT_SE2: u32 = 0x219;
 const SH_COMPUTE_PGM_RSRC3: u32 = 0x228;
 const SH_COMPUTE_USER_DATA_0: u32 = 0x240;
 
+/// `NEO_DIRECT_SHADING_RATE=2` (or `2x1`, `1x2`): pixel shaders run once per block of that many
+/// pixels, with every size and coordinate unchanged; edges keep their full resolution. The
+/// value has the X rate in bit 0 and the Y rate in bit 4, 0 when off.
+fn shading_rate() -> u32 {
+    static RATE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *RATE.get_or_init(|| match std::env::var("NEO_DIRECT_SHADING_RATE").as_deref() {
+        Ok("2") | Ok("2x2") => 0x11,
+        Ok("2x1") => 0x01,
+        Ok("1x2") => 0x10,
+        _ => 0,
+    })
+}
+
 const HOST_DEFAULTS: &[(usize, u32, u32)] = &[
     (BANK_SH, 0x030, 7), // SPI_SHADER_REQ_CTRL_PS
     (BANK_SH, 0x032, 0),
@@ -1312,7 +1325,17 @@ impl Direct {
         for packet in packets {
             self.raw(&packet);
         }
+        self.emit_shading_rate();
         self.sync();
+    }
+
+    /// The depth stage overrides every draw's shading rate (DB_VRS_OVERRIDE_CNTL), as a desktop
+    /// driver does for its own 2x2 option.
+    fn emit_shading_rate(&mut self) {
+        let rate = shading_rate();
+        if rate != 0 {
+            self.raw(&[pkt3(IT_SET_CONTEXT_REG, 2, false), 0x019, 1 | (rate & 1) << 4 | (rate >> 4 & 1) << 6]);
+        }
     }
 
     /// One guest register write, passed through.
@@ -1403,6 +1426,7 @@ impl Direct {
                 self.emit(bank, offset, value);
             }
         }
+        self.emit_shading_rate();
         for &(offset, value) in values {
             self.set(BANK_CONTEXT, offset, value);
         }
